@@ -1,0 +1,6 @@
+{
+  "name": "Dagus POS",
+  "description": "Sistema Punto de Venta (POS) y control de inventarios por lotes FEFO, variantes, comprobantes 80mm/A4 y WhatsApp para comercio minorista y ferretería.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
