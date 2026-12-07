@@ -8,8 +8,10 @@ import com.example.dagus.data.local.StoreSettingsEntity
 import com.example.dagus.data.model.CustomerDocType
 import com.example.dagus.data.model.CustomerLookupResult
 import com.example.dagus.data.model.PaymentMethod
+import com.example.dagus.data.model.PosDocumentType
 import com.example.dagus.data.model.SaleWithItems
 import com.example.dagus.data.model.SunatUnits
+import com.example.dagus.data.model.TaxAffectation
 import com.example.dagus.data.model.formatMoney
 import com.example.dagus.data.model.formatQty
 import kotlinx.coroutines.Dispatchers
@@ -276,6 +278,9 @@ class ExternalIntegrationService {
 
     fun buildWhatsAppMessage(saleWithItems: SaleWithItems, settings: StoreSettingsEntity): String {
         val s = saleWithItems.sale
+        val docType = saleWithItems.documentType
+        val meta = saleWithItems.notesMetadata
+        val tax = saleWithItems.taxBreakdown
         val fmtDate = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault())
             .format(Date(s.createdAtMillis))
         val payLabel = runCatching { PaymentMethod.valueOf(s.paymentMethod).label }.getOrDefault(s.paymentMethod)
@@ -292,18 +297,44 @@ class ExternalIntegrationService {
         if (s.customerDocNumber.isNotBlank()) {
             sb.appendLine("Doc: ${s.customerDocType} ${s.customerDocNumber}")
         }
+        if (docType == PosDocumentType.COTIZACION && meta.validityDays != null) {
+            sb.appendLine("Vigencia: ${meta.validityDays} días")
+        }
+        meta.dispatchGuide?.let { dg ->
+            sb.appendLine("Motivo traslado: ${dg.motivoTraslado}")
+            if (dg.puntoPartida.isNotBlank()) sb.appendLine("Partida: ${dg.puntoPartida}")
+            if (dg.puntoLlegada.isNotBlank()) sb.appendLine("Llegada: ${dg.puntoLlegada}")
+            if (dg.placaVehiculo.isNotBlank()) sb.appendLine("Placa: ${dg.placaVehiculo}")
+        }
         sb.appendLine("------------------------")
         saleWithItems.items.forEach { item ->
             val unitShort = SunatUnits.byCode(item.unitCode).shortLabel
             val variantTag = if (!item.variantName.isNullOrBlank()) " (${item.variantName})" else ""
-            sb.appendLine("• ${formatQty(item.quantity)} $unitShort ${item.description}$variantTag")
+            val taxTag = when (TaxAffectation.fromCode(item.taxType)) {
+                TaxAffectation.EXONERADO -> " [Exon.]"
+                TaxAffectation.INAFECTO -> " [Inaf.]"
+                TaxAffectation.GRAVADO -> ""
+            }
+            sb.appendLine("• ${formatQty(item.quantity)} $unitShort ${item.description}$variantTag$taxTag")
             sb.appendLine("  ${settings.currencySymbol} ${formatMoney(item.appliedUnitPrice)} c/u = *${settings.currencySymbol} ${formatMoney(item.subtotal)}*")
         }
         sb.appendLine("------------------------")
+        if (tax.opGravada > 0.0) {
+            sb.appendLine("Op. Gravada: ${settings.currencySymbol} ${formatMoney(tax.opGravada)}")
+            sb.appendLine("I.G.V. (18%): ${settings.currencySymbol} ${formatMoney(tax.igvAmount)}")
+        }
+        if (tax.opExonerada > 0.0) {
+            sb.appendLine("Op. Exonerada: ${settings.currencySymbol} ${formatMoney(tax.opExonerada)}")
+        }
+        if (tax.opInafecta > 0.0) {
+            sb.appendLine("Op. Inafecta: ${settings.currencySymbol} ${formatMoney(tax.opInafecta)}")
+        }
         sb.appendLine("*TOTAL: ${settings.currencySymbol} ${formatMoney(s.totalAmount)}*")
-        sb.appendLine("Pago: $payLabel")
-        if (s.paymentMethod == PaymentMethod.EFECTIVO.name) {
-            sb.appendLine("Recibido: ${settings.currencySymbol} ${formatMoney(s.amountReceived)} | Vuelto: ${settings.currencySymbol} ${formatMoney(s.changeGiven)}")
+        if (docType != PosDocumentType.COTIZACION && docType != PosDocumentType.GUIA_REMISION) {
+            sb.appendLine("Pago: $payLabel")
+            if (s.paymentMethod == PaymentMethod.EFECTIVO.name) {
+                sb.appendLine("Recibido: ${settings.currencySymbol} ${formatMoney(s.amountReceived)} | Vuelto: ${settings.currencySymbol} ${formatMoney(s.changeGiven)}")
+            }
         }
         sb.appendLine()
         sb.append("¡Gracias por su preferencia en ${settings.tradeName}!")

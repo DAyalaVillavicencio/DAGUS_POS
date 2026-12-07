@@ -17,14 +17,20 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Print
 import androidx.compose.material.icons.rounded.ReceiptLong
-import androidx.compose.material.icons.rounded.Send
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -44,6 +50,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -53,22 +62,32 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import coil.compose.AsyncImage
 import com.example.dagus.data.local.StoreSettingsEntity
 import com.example.dagus.data.model.PaymentMethod
+import com.example.dagus.data.model.PosDocumentType
 import com.example.dagus.data.model.SaleWithItems
 import com.example.dagus.data.model.SunatUnits
+import com.example.dagus.data.model.TaxAffectation
 import com.example.dagus.data.model.formatMoney
 import com.example.dagus.data.model.formatQty
+import com.example.dagus.data.service.ApisPeruBillingService
 import com.example.dagus.data.service.ExternalIntegrationService
 import com.example.dagus.data.service.ReceiptPrintFormat
 import com.example.dagus.data.service.ReceiptPrintService
+import com.example.ui.theme.AmberContainer
+import com.example.ui.theme.AmberOnContainer
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.DagusHeaderGradient
 import com.example.ui.theme.DagusNavy
 import com.example.ui.theme.DagusSky
+import com.example.ui.theme.DagusSkySoft
 import com.example.ui.theme.EmeraldContainer
+import com.example.ui.theme.EmeraldOnContainer
 import com.example.ui.theme.EmeraldPrimary
 import com.example.ui.theme.JetBrainsMono
+import com.example.ui.theme.RedContainer
+import com.example.ui.theme.RedCritical
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -79,6 +98,8 @@ fun ReceiptModalDialog(
     settings: StoreSettingsEntity,
     integrations: ExternalIntegrationService,
     onSendWebhook: (String, SaleWithItems, (String) -> Unit) -> Unit,
+    isSendingSunat: Boolean = false,
+    onRetrySunat: (SaleWithItems) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -182,6 +203,13 @@ fun ReceiptModalDialog(
                         A4SheetPreviewCard(saleWithItems, settings)
                     }
 
+                    // SUNAT / CDR Electronic Billing Status Card
+                    SunatReceiptStatusCard(
+                        saleWithItems = saleWithItems,
+                        isSendingSunat = isSendingSunat,
+                        onRetrySunat = { onRetrySunat(saleWithItems) }
+                    )
+
                     // WhatsApp Phone Input
                     OutlinedTextField(
                         value = whatsappPhone,
@@ -280,7 +308,7 @@ fun ReceiptModalDialog(
                             .height(50.dp)
                             .testTag("send_whatsapp_button")
                     ) {
-                        Icon(Icons.Rounded.Send, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text(
                             text = if (settings.whatsappApiUrl.isNotBlank()) {
@@ -298,11 +326,29 @@ fun ReceiptModalDialog(
 }
 
 @Composable
+private fun resolveStoreLogoModel(settings: StoreSettingsEntity): Any? {
+    val context = LocalContext.current
+    val localFile = remember(settings.logoUri) { ReceiptPrintService.localLogoFile(context) }
+    return remember(settings.logoUri, localFile.lastModified()) {
+        when {
+            localFile.exists() && localFile.length() > 0L -> localFile
+            settings.logoUri.isNotBlank() -> settings.logoUri
+            else -> null
+        }
+    }
+}
+
+@Composable
 private fun Thermal80mmPreviewCard(
     saleWithItems: SaleWithItems,
     settings: StoreSettingsEntity
 ) {
     val s = saleWithItems.sale
+    val docType = saleWithItems.documentType
+    val notesMeta = remember(s.notes, s.id) { saleWithItems.notesMetadata }
+    val breakdown = remember(saleWithItems.items) { saleWithItems.taxBreakdown }
+    val logoModel = resolveStoreLogoModel(settings)
+    val grayscaleFilter = remember { ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0f) }) }
     val dateStr = remember(s.createdAtMillis) {
         SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale.getDefault()).format(Date(s.createdAtMillis))
     }
@@ -320,12 +366,34 @@ private fun Thermal80mmPreviewCard(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
+            if (logoModel != null) {
+                Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    AsyncImage(
+                        model = logoModel,
+                        contentDescription = "Logo del comercio",
+                        contentScale = ContentScale.Fit,
+                        colorFilter = grayscaleFilter,
+                        modifier = Modifier
+                            .height(52.dp)
+                            .fillMaxWidth(0.55f)
+                            .padding(bottom = 4.dp)
+                    )
+                }
+            }
             Text(
                 text = settings.tradeName,
                 style = MaterialTheme.typography.titleLarge.copy(fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold),
                 textAlign = TextAlign.Center,
                 modifier = Modifier.fillMaxWidth()
             )
+            if (settings.razonSocial.isNotBlank() && !settings.razonSocial.equals(settings.tradeName, ignoreCase = true)) {
+                Text(
+                    text = settings.razonSocial,
+                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMono, fontWeight = FontWeight.SemiBold),
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
             Text(
                 text = "RUC: ${settings.ruc}\n${settings.address}",
                 style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono),
@@ -339,6 +407,15 @@ private fun Thermal80mmPreviewCard(
                 textAlign = TextAlign.Center,
                 modifier = Modifier.fillMaxWidth()
             )
+            if (docType == PosDocumentType.COTIZACION && notesMeta.validityDays != null) {
+                Text(
+                    text = "VALIDEZ: ${notesMeta.validityDays} DÍA(S)",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold),
+                    textAlign = TextAlign.Center,
+                    color = AmberOnContainer,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
             HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp), color = Color(0xFF94A3B8))
             Text("FECHA:   $dateStr", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
             Text("CAJERO:  ${s.attendedBy}", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
@@ -349,13 +426,24 @@ private fun Thermal80mmPreviewCard(
             if (s.customerAddress.isNotBlank()) {
                 Text("DIR:     ${s.customerAddress}", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
             }
+            notesMeta.dispatchGuide?.let { dg ->
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp), color = Color(0xFF94A3B8))
+                Text("TRASLADO: ${dg.motivoTraslado}", style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold))
+                if (dg.puntoPartida.isNotBlank()) Text("PARTIDA:  ${dg.puntoPartida}", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
+                if (dg.puntoLlegada.isNotBlank()) Text("LLEGADA:  ${dg.puntoLlegada}", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
+                if (dg.placaVehiculo.isNotBlank()) Text("PLACA:    ${dg.placaVehiculo}", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
+                if (dg.conductorDocLicencia.isNotBlank()) Text("CHOF./LIC:${dg.conductorDocLicencia}", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
+                if (dg.pesoBrutoTotalKgm.isNotBlank()) Text("PESO:     ${dg.pesoBrutoTotalKgm} KGM", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
+            }
             HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp), color = Color(0xFF94A3B8))
 
             saleWithItems.items.forEach { item ->
                 val unitShort = SunatUnits.byCode(item.unitCode).shortLabel
                 val varLabel = if (!item.variantName.isNullOrBlank()) " (${item.variantName})" else ""
+                val itemTax = TaxAffectation.fromCode(item.taxType)
+                val taxSuffix = if (itemTax != TaxAffectation.GRAVADO) " [${itemTax.shortLabel}]" else ""
                 Text(
-                    text = "${item.description}$varLabel",
+                    text = "${item.description}$varLabel$taxSuffix",
                     style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold)
                 )
                 Row(
@@ -378,6 +466,28 @@ private fun Thermal80mmPreviewCard(
             }
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp), color = Color(0xFF94A3B8))
+            if (breakdown.opGravada > 0.0) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("OP. GRAVADA:", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
+                    Text("${settings.currencySymbol} ${formatMoney(breakdown.opGravada)}", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
+                }
+            }
+            if (breakdown.opExonerada > 0.0) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("OP. EXONERADA:", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
+                    Text("${settings.currencySymbol} ${formatMoney(breakdown.opExonerada)}", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
+                }
+            }
+            if (breakdown.opInafecta > 0.0) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("OP. INAFECTA:", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
+                    Text("${settings.currencySymbol} ${formatMoney(breakdown.opInafecta)}", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
+                }
+            }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("I.G.V. (18%):", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
+                Text("${settings.currencySymbol} ${formatMoney(breakdown.igvAmount)}", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
+            }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("TOTAL:", style = MaterialTheme.typography.titleMedium.copy(fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold))
                 Text(
@@ -386,26 +496,277 @@ private fun Thermal80mmPreviewCard(
                     color = EmeraldPrimary
                 )
             }
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("PAGO:", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
-                Text(payLabel, style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
-            }
-            if (s.paymentMethod == PaymentMethod.EFECTIVO.name) {
+            if (docType != PosDocumentType.COTIZACION && docType != PosDocumentType.GUIA_REMISION) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("RECIBIDO / VUELTO:", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
-                    Text(
-                        "${settings.currencySymbol} ${formatMoney(s.amountReceived)} / ${settings.currencySymbol} ${formatMoney(s.changeGiven)}",
-                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono)
-                    )
+                    Text("PAGO:", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
+                    Text(payLabel, style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
+                }
+                if (s.paymentMethod == PaymentMethod.EFECTIVO.name) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("RECIBIDO / VUELTO:", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
+                        Text(
+                            "${settings.currencySymbol} ${formatMoney(s.amountReceived)} / ${settings.currencySymbol} ${formatMoney(s.changeGiven)}",
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono)
+                        )
+                    }
                 }
             }
             Spacer(Modifier.height(6.dp))
+            notesMeta.sunatBilling?.takeIf { it.sunatAccepted }?.let { sb ->
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp), color = Color(0xFF94A3B8))
+                if (sb.cdrDescription.isNotBlank()) {
+                    Text(
+                        text = sb.cdrDescription,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold),
+                        textAlign = TextAlign.Center,
+                        color = EmeraldPrimary,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                if (sb.hash.isNotBlank()) {
+                    Text(
+                        text = "HASH: ${sb.hash}",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono, fontSize = 10.sp),
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
             Text(
-                text = "¡Gracias por su compra en ${settings.tradeName}!",
+                text = when (docType) {
+                    PosDocumentType.COTIZACION -> "Cotización informativa — no válida como comprobante tributario"
+                    PosDocumentType.GUIA_REMISION -> "Documento de control de traslado — ${settings.tradeName}"
+                    else -> "¡Gracias por su compra en ${settings.tradeName}!"
+                },
                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono),
                 textAlign = TextAlign.Center,
                 modifier = Modifier.fillMaxWidth()
             )
+        }
+    }
+}
+
+@Composable
+private fun SunatReceiptStatusCard(
+    saleWithItems: SaleWithItems,
+    isSendingSunat: Boolean,
+    onRetrySunat: () -> Unit
+) {
+    val docType = saleWithItems.documentType
+    val sunatBilling = remember(saleWithItems.sale.notes, saleWithItems.sale.id) {
+        saleWithItems.notesMetadata.sunatBilling
+    }
+
+    if (!ApisPeruBillingService.shouldSendToSunat(docType)) {
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = DagusSkySoft,
+            border = BorderStroke(1.dp, DagusNavy.copy(alpha = 0.15f)),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("sunat_status_internal_card")
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.padding(12.dp)
+            ) {
+                Icon(Icons.Rounded.Info, contentDescription = null, tint = DagusNavy, modifier = Modifier.size(18.dp))
+                Text(
+                    text = "Documento de control interno — no se envía electrónicamente a SUNAT.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = DagusNavy
+                )
+            }
+        }
+        return
+    }
+
+    when {
+        isSendingSunat -> {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = DagusSkySoft,
+                border = BorderStroke(1.dp, DagusSky),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("sunat_status_sending_card")
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.padding(12.dp)
+                ) {
+                    CircularProgressIndicator(
+                        color = DagusNavy,
+                        strokeWidth = 2.5.dp,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Column {
+                        Text(
+                            text = "Enviando comprobante a SUNAT (APIsPeru)...",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = DagusNavy,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Generando XML firmado y esperando CDR...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+
+        sunatBilling?.sunatAccepted == true -> {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = EmeraldContainer,
+                border = BorderStroke(1.dp, EmeraldPrimary.copy(alpha = 0.4f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("sunat_status_accepted_card")
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.Verified,
+                            contentDescription = "Aceptado por SUNAT",
+                            tint = EmeraldOnContainer,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = "ACEPTADO POR SUNAT (CDR)",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = EmeraldOnContainer
+                        )
+                    }
+                    if (sunatBilling.cdrDescription.isNotBlank()) {
+                        Text(
+                            text = sunatBilling.cdrDescription,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = EmeraldOnContainer
+                        )
+                    }
+                    if (sunatBilling.hash.isNotBlank()) {
+                        Text(
+                            text = "Hash: ${sunatBilling.hash}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono),
+                            color = EmeraldOnContainer
+                        )
+                    }
+                }
+            }
+        }
+
+        sunatBilling != null && sunatBilling.attempted -> {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = RedContainer,
+                border = BorderStroke(1.dp, RedCritical.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("sunat_status_error_card")
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.ErrorOutline,
+                            contentDescription = "Error envío SUNAT",
+                            tint = RedCritical,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = "Pendiente / Error en envío SUNAT",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = RedCritical
+                        )
+                    }
+                    val detail = sunatBilling.errorMessage?.takeIf { it.isNotBlank() }
+                        ?: sunatBilling.cdrDescription.takeIf { it.isNotBlank() }
+                        ?: "No se pudo obtener respuesta CDR de SUNAT."
+                    Text(
+                        text = detail,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = RedCritical
+                    )
+                    Button(
+                        onClick = onRetrySunat,
+                        colors = ButtonDefaults.buttonColors(containerColor = RedCritical),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("retry_sunat_receipt_button")
+                    ) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Reintentar envío a SUNAT", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
+        else -> {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = AmberContainer,
+                border = BorderStroke(1.dp, AmberOnContainer.copy(alpha = 0.35f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("sunat_status_pending_card")
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.CloudDone,
+                            contentDescription = "Pendiente envío SUNAT",
+                            tint = AmberOnContainer,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = "Comprobante guardado localmente — pendiente envío a SUNAT",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = AmberOnContainer
+                        )
+                    }
+                    Button(
+                        onClick = onRetrySunat,
+                        colors = ButtonDefaults.buttonColors(containerColor = DagusNavy),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("send_sunat_receipt_button")
+                    ) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Enviar a SUNAT (APIsPeru)", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
         }
     }
 }
@@ -416,6 +777,10 @@ private fun A4SheetPreviewCard(
     settings: StoreSettingsEntity
 ) {
     val s = saleWithItems.sale
+    val docType = saleWithItems.documentType
+    val notesMeta = remember(s.notes, s.id) { saleWithItems.notesMetadata }
+    val breakdown = remember(saleWithItems.items) { saleWithItems.taxBreakdown }
+    val logoModel = resolveStoreLogoModel(settings)
     val dateStr = remember(s.createdAtMillis) {
         SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date(s.createdAtMillis))
     }
@@ -432,10 +797,27 @@ private fun A4SheetPreviewCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(settings.tradeName, style = MaterialTheme.typography.titleLarge, color = DagusNavy)
-                    Text("RUC: ${settings.ruc}", style = MaterialTheme.typography.labelMedium, color = DagusSky)
-                    Text(settings.address, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (logoModel != null) {
+                        AsyncImage(
+                            model = logoModel,
+                            contentDescription = "Logo del comercio",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.size(46.dp)
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(settings.tradeName, style = MaterialTheme.typography.titleLarge, color = DagusNavy)
+                        if (settings.razonSocial.isNotBlank() && !settings.razonSocial.equals(settings.tradeName, ignoreCase = true)) {
+                            Text(settings.razonSocial, style = MaterialTheme.typography.labelSmall, color = DagusNavy, fontWeight = FontWeight.SemiBold)
+                        }
+                        Text("RUC: ${settings.ruc}", style = MaterialTheme.typography.labelMedium, color = DagusSky)
+                        Text(settings.address, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
                 Surface(
                     shape = RoundedCornerShape(10.dp),
@@ -464,6 +846,21 @@ private fun A4SheetPreviewCard(
                     }
                     Text("Fecha: $dateStr", style = MaterialTheme.typography.bodySmall)
                     Text("Atendido por: ${s.attendedBy}", style = MaterialTheme.typography.bodySmall, color = DagusNavy, fontWeight = FontWeight.SemiBold)
+                    if (docType == PosDocumentType.COTIZACION && notesMeta.validityDays != null) {
+                        Text("Vigencia de Cotización: ${notesMeta.validityDays} día(s)", style = MaterialTheme.typography.bodySmall, color = AmberOnContainer, fontWeight = FontWeight.SemiBold)
+                    }
+                    notesMeta.dispatchGuide?.let { dg ->
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                        Text("Motivo traslado: ${dg.motivoTraslado}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                        if (dg.puntoPartida.isNotBlank()) Text("Partida: ${dg.puntoPartida}", style = MaterialTheme.typography.bodySmall)
+                        if (dg.puntoLlegada.isNotBlank()) Text("Llegada: ${dg.puntoLlegada}", style = MaterialTheme.typography.bodySmall)
+                        if (dg.placaVehiculo.isNotBlank() || dg.conductorDocLicencia.isNotBlank()) {
+                            Text("Vehículo/Conductor: ${dg.placaVehiculo.ifBlank { "-" }} • ${dg.conductorDocLicencia.ifBlank { "-" }}", style = MaterialTheme.typography.bodySmall)
+                        }
+                        if (dg.pesoBrutoTotalKgm.isNotBlank()) {
+                            Text("Peso Bruto: ${dg.pesoBrutoTotalKgm} KGM", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
                 }
             }
 
@@ -474,12 +871,13 @@ private fun A4SheetPreviewCard(
                         .background(DagusNavy, RoundedCornerShape(6.dp))
                         .padding(horizontal = 8.dp, vertical = 5.dp)
                 ) {
-                    Text("Producto", color = Color.White, style = MaterialTheme.typography.labelSmall, modifier = Modifier.weight(1.7f))
+                    Text("Producto / Servicio", color = Color.White, style = MaterialTheme.typography.labelSmall, modifier = Modifier.weight(1.7f))
                     Text("Cant.", color = Color.White, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.End, modifier = Modifier.weight(0.6f))
                     Text("Importe", color = Color.White, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.End, modifier = Modifier.weight(0.9f))
                 }
                 saleWithItems.items.forEach { item ->
                     val unitShort = SunatUnits.byCode(item.unitCode).shortLabel
+                    val itemTax = TaxAffectation.fromCode(item.taxType)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -488,8 +886,12 @@ private fun A4SheetPreviewCard(
                     ) {
                         Column(modifier = Modifier.weight(1.7f)) {
                             Text(item.description, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
-                            if (!item.variantName.isNullOrBlank()) {
-                                Text(item.variantName, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            val subInfo = listOfNotNull(
+                                item.variantName?.takeIf { it.isNotBlank() },
+                                itemTax.shortLabel.takeIf { itemTax != TaxAffectation.GRAVADO }
+                            ).joinToString(" • ")
+                            if (subInfo.isNotBlank()) {
+                                Text(subInfo, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
                         Text(
@@ -508,6 +910,37 @@ private fun A4SheetPreviewCard(
                 }
             }
 
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(DagusNavy.copy(alpha = 0.05f), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                if (breakdown.opGravada > 0.0) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Op. Gravada", style = MaterialTheme.typography.bodySmall)
+                        Text("${settings.currencySymbol} ${formatMoney(breakdown.opGravada)}", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
+                    }
+                }
+                if (breakdown.opExonerada > 0.0) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Op. Exonerada", style = MaterialTheme.typography.bodySmall)
+                        Text("${settings.currencySymbol} ${formatMoney(breakdown.opExonerada)}", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
+                    }
+                }
+                if (breakdown.opInafecta > 0.0) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Op. Inafecta", style = MaterialTheme.typography.bodySmall)
+                        Text("${settings.currencySymbol} ${formatMoney(breakdown.opInafecta)}", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
+                    }
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("I.G.V. (18%)", style = MaterialTheme.typography.bodySmall)
+                    Text("${settings.currencySymbol} ${formatMoney(breakdown.igvAmount)}", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
+                }
+            }
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -515,7 +948,7 @@ private fun A4SheetPreviewCard(
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text("TOTAL A PAGAR", color = Color.White, style = MaterialTheme.typography.labelLarge)
+                Text("TOTAL", color = Color.White, style = MaterialTheme.typography.labelLarge)
                 Text(
                     "${settings.currencySymbol} ${formatMoney(s.totalAmount)}",
                     color = Color.White,

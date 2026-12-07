@@ -28,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AddCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.ShoppingCart
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -63,14 +64,19 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import com.example.dagus.data.local.ProductVariantEntity
 import com.example.dagus.data.model.ExpiryStatus
 import com.example.dagus.data.model.PosDashboardSnapshot
 import com.example.dagus.data.model.ProductWithDetails
 import com.example.dagus.data.model.StockStatus
 import com.example.dagus.data.model.SunatUnits
+import com.example.dagus.data.model.TaxAffectation
 import com.example.dagus.data.model.formatMoney
 import com.example.dagus.data.model.formatQty
+import com.example.dagus.ui.components.BarcodeScannerDialog
 import com.example.dagus.ui.components.DagusGradientHeader
 import com.example.dagus.ui.components.ProductThumbnail
 import com.example.dagus.ui.components.StockStatusPill
@@ -95,6 +101,7 @@ fun PosScreen(
     cartState: PosCartUiState,
     authState: AuthSessionState,
     onLogout: () -> Unit,
+    onNavigateToCatalog: () -> Unit = {},
     viewModel: DagusViewModel,
     modifier: Modifier = Modifier
 ) {
@@ -103,7 +110,11 @@ fun PosScreen(
     var selectedSubcategoryId by remember { mutableStateOf<Long?>(null) }
     var variantPickerProduct by remember { mutableStateOf<ProductWithDetails?>(null) }
     var showFreeSaleDialog by remember { mutableStateOf(false) }
+    var freeSalePrefillDesc by remember { mutableStateOf("") }
     var showMobileCartSheet by remember { mutableStateOf(false) }
+    var showBarcodeScanner by remember { mutableStateOf(false) }
+    var lastScannerFeedback by remember { mutableStateOf<String?>(null) }
+    var notFoundScannedCode by remember { mutableStateOf<String?>(null) }
 
     val activeSubcategories = remember(snapshot.categories, selectedCategoryId) {
         snapshot.categories.firstOrNull { it.category.id == selectedCategoryId }?.subcategories.orEmpty()
@@ -145,13 +156,13 @@ fun PosScreen(
                     ) {
                         Icon(
                             Icons.Rounded.AddCircle,
-                            contentDescription = "Venta libre",
+                            contentDescription = "Servicio o venta libre",
                             tint = Color.White,
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(Modifier.width(5.dp))
                         Text(
-                            text = "Venta Libre",
+                            text = "Servicio / Libre",
                             style = MaterialTheme.typography.labelLarge,
                             color = Color.White
                         )
@@ -178,9 +189,24 @@ fun PosScreen(
                             placeholder = { Text("Buscar producto o código de barras...") },
                             leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = "Buscar", tint = DagusNavy) },
                             trailingIcon = {
-                                if (searchQuery.isNotEmpty()) {
-                                    IconButton(onClick = { searchQuery = "" }) {
-                                        Icon(Icons.Rounded.Close, contentDescription = "Limpiar búsqueda")
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (searchQuery.isNotEmpty()) {
+                                        IconButton(onClick = { searchQuery = "" }) {
+                                            Icon(Icons.Rounded.Close, contentDescription = "Limpiar búsqueda")
+                                        }
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            lastScannerFeedback = null
+                                            showBarcodeScanner = true
+                                        },
+                                        modifier = Modifier.testTag("pos_barcode_scan_button")
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.QrCodeScanner,
+                                            contentDescription = "Escanear código de barras",
+                                            tint = DagusNavy
+                                        )
                                     }
                                 }
                             },
@@ -370,9 +396,14 @@ fun PosScreen(
                             onStepQty = viewModel::stepCartItemQuantity,
                             onSetQty = viewModel::updateCartItemQuantity,
                             onSetPrice = viewModel::updateCartItemUnitPrice,
+                            onSetItemTaxType = viewModel::updateCartItemTaxType,
                             onSwitchVariant = viewModel::switchCartItemVariant,
                             onRemoveItem = viewModel::removeCartItem,
                             onClearCart = viewModel::clearCart,
+                            onDocumentTypeChange = viewModel::updateDocumentType,
+                            onQuoteValidityDaysChange = viewModel::updateQuoteValidityDays,
+                            onDispatchGuideChange = viewModel::updateDispatchGuide,
+                            onDeductStockOnDispatchChange = viewModel::updateDeductStockOnDispatch,
                             onDocTypeChange = viewModel::updateCustomerDocType,
                             onDocNumberChange = viewModel::updateCustomerDocNumber,
                             onLookupCustomer = { force -> viewModel.lookupCustomerApi(force) },
@@ -403,9 +434,14 @@ fun PosScreen(
                 onStepQty = viewModel::stepCartItemQuantity,
                 onSetQty = viewModel::updateCartItemQuantity,
                 onSetPrice = viewModel::updateCartItemUnitPrice,
+                onSetItemTaxType = viewModel::updateCartItemTaxType,
                 onSwitchVariant = viewModel::switchCartItemVariant,
                 onRemoveItem = viewModel::removeCartItem,
                 onClearCart = viewModel::clearCart,
+                onDocumentTypeChange = viewModel::updateDocumentType,
+                onQuoteValidityDaysChange = viewModel::updateQuoteValidityDays,
+                onDispatchGuideChange = viewModel::updateDispatchGuide,
+                onDeductStockOnDispatchChange = viewModel::updateDeductStockOnDispatch,
                 onDocTypeChange = viewModel::updateCustomerDocType,
                 onDocNumberChange = viewModel::updateCustomerDocNumber,
                 onLookupCustomer = { force -> viewModel.lookupCustomerApi(force) },
@@ -439,15 +475,122 @@ fun PosScreen(
         }
     }
 
-    // "+ Venta Libre" Dialog
+    // "+ Servicio / Venta Libre" Dialog
     if (showFreeSaleDialog) {
         FreeSaleDialog(
             currency = snapshot.settings.currencySymbol,
-            onAdd = { desc, unitCode, qty, price ->
-                viewModel.addFreeSaleToCart(desc, unitCode, qty, price)
+            initialDescription = freeSalePrefillDesc,
+            onAdd = { desc, unitCode, qty, price, taxType, isService ->
+                viewModel.addFreeSaleToCart(desc, unitCode, qty, price, taxType, isService)
+                freeSalePrefillDesc = ""
                 showFreeSaleDialog = false
             },
-            onDismiss = { showFreeSaleDialog = false }
+            onDismiss = {
+                freeSalePrefillDesc = ""
+                showFreeSaleDialog = false
+            }
+        )
+    }
+
+    // Native CameraX + ML Kit Barcode Scanner
+    if (showBarcodeScanner) {
+        BarcodeScannerDialog(
+            title = "Escanear en POS",
+            allowContinuousMode = true,
+            lastScannedFeedback = lastScannerFeedback,
+            onBarcodeDetected = { code, _ ->
+                val match = viewModel.findProductByBarcode(code)
+                if (match != null) {
+                    val (product, matchedVariant) = match
+                    when {
+                        matchedVariant != null -> {
+                            viewModel.addProductVariantToCart(product, matchedVariant)
+                            lastScannerFeedback = "Agregado: ${product.product.name} (${matchedVariant.name})"
+                        }
+                        product.variants.size == 1 -> {
+                            val v = product.variants.first()
+                            viewModel.addProductVariantToCart(product, v)
+                            lastScannerFeedback = "Agregado: ${product.product.name}"
+                        }
+                        else -> {
+                            showBarcodeScanner = false
+                            variantPickerProduct = product
+                        }
+                    }
+                } else {
+                    showBarcodeScanner = false
+                    notFoundScannedCode = code
+                }
+            },
+            onDismiss = { showBarcodeScanner = false }
+        )
+    }
+
+    // Prompt when scanned barcode is not in catalog
+    notFoundScannedCode?.let { missingCode ->
+        AlertDialog(
+            onDismissRequest = { notFoundScannedCode = null },
+            title = { Text("Código no encontrado", color = DagusNavy, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("El código escaneado no corresponde a ningún producto o variante del catálogo:")
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = DagusSkySoft
+                    ) {
+                        Text(
+                            text = missingCode,
+                            style = MaterialTheme.typography.titleSmall.copy(
+                                fontFamily = JetBrainsMono,
+                                fontWeight = FontWeight.Bold
+                            ),
+                            color = DagusNavy,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
+                    Text(
+                        text = if (authState.isAdmin) {
+                            "Puedes registrarlo como nuevo producto en el catálogo o cobrarlo ahora como Venta Libre."
+                        } else {
+                            "Puedes cobrarlo ahora como Venta Libre o pedir a un Administrador que lo registre."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            freeSalePrefillDesc = "Artículo $missingCode"
+                            notFoundScannedCode = null
+                            showFreeSaleDialog = true
+                        },
+                        modifier = Modifier.testTag("scanned_not_found_free_sale_button")
+                    ) {
+                        Text("Venta Libre")
+                    }
+                    if (authState.isAdmin) {
+                        Button(
+                            onClick = {
+                                viewModel.requestCreateProductWithBarcode(missingCode)
+                                notFoundScannedCode = null
+                                onNavigateToCatalog()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = EmeraldPrimary),
+                            modifier = Modifier.testTag("scanned_not_found_create_button")
+                        ) {
+                            Text("Crear Producto")
+                        }
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { notFoundScannedCode = null }) {
+                    Text("Cerrar")
+                }
+            }
         )
     }
 }
@@ -459,8 +602,9 @@ private fun PosProductCard(
     onClick: () -> Unit
 ) {
     val baseUnitShort = SunatUnits.byCode(item.product.baseUnitCode).shortLabel
-    val stockLabel = when (item.stockStatus) {
-        StockStatus.OUT_OF_STOCK -> "Agotado"
+    val stockLabel = when {
+        item.product.isService -> "SERVICIO"
+        item.stockStatus == StockStatus.OUT_OF_STOCK -> "Agotado"
         else -> "${formatQty(item.totalBaseStock)} $baseUnitShort"
     }
 
@@ -470,7 +614,7 @@ private fun PosProductCard(
         shadowElevation = 2.dp,
         border = BorderStroke(
             width = 1.dp,
-            color = when (item.stockStatus) {
+            color = if (item.product.isService) DagusSky.copy(alpha = 0.4f) else when (item.stockStatus) {
                 StockStatus.OUT_OF_STOCK -> RedCritical.copy(alpha = 0.35f)
                 StockStatus.LOW -> AmberWarning.copy(alpha = 0.45f)
                 StockStatus.OPTIMAL -> MaterialTheme.colorScheme.outlineVariant
@@ -493,14 +637,31 @@ private fun PosProductCard(
                     productName = item.product.name,
                     modifier = Modifier.fillMaxSize()
                 )
-                StockStatusPill(
-                    status = item.stockStatus,
-                    label = stockLabel,
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(6.dp)
-                )
-                if (item.expiryStatus == ExpiryStatus.EXPIRED || item.expiryStatus == ExpiryStatus.EXPIRING_SOON) {
+                if (item.product.isService) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = DagusNavy,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(6.dp)
+                    ) {
+                        Text(
+                            text = "SERVICIO",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = Color.White,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                        )
+                    }
+                } else {
+                    StockStatusPill(
+                        status = item.stockStatus,
+                        label = stockLabel,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(6.dp)
+                    )
+                }
+                if (!item.product.isService && (item.expiryStatus == ExpiryStatus.EXPIRED || item.expiryStatus == ExpiryStatus.EXPIRING_SOON)) {
                     Surface(
                         shape = RoundedCornerShape(8.dp),
                         color = if (item.expiryStatus == ExpiryStatus.EXPIRED) RedCritical else AmberWarning,
@@ -648,10 +809,21 @@ private fun VariantQuickPickerSheet(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            StockStatusPill(
-                                status = status,
-                                label = "Disp: ${formatQty(avail)} ${unitObj.shortLabel}"
-                            )
+                            if (product.product.isService) {
+                                Surface(shape = RoundedCornerShape(6.dp), color = DagusNavy) {
+                                    Text(
+                                        text = "Servicio",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.White,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            } else {
+                                StockStatusPill(
+                                    status = status,
+                                    label = "Disp: ${formatQty(avail)} ${unitObj.shortLabel}"
+                                )
+                            }
                         }
                     }
                     Surface(
@@ -684,31 +856,33 @@ private fun VariantQuickPickerSheet(
 @Composable
 private fun FreeSaleDialog(
     currency: String,
-    onAdd: (String, String, Double, Double) -> Unit,
+    initialDescription: String = "",
+    onAdd: (String, String, Double, Double, TaxAffectation, Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var description by remember { mutableStateOf("") }
-    var unitCode by remember { mutableStateOf("NIU") }
+    var description by remember(initialDescription) { mutableStateOf(initialDescription) }
+    var unitCode by remember { mutableStateOf("ZZ") }
     var quantityText by remember { mutableStateOf("1") }
     var priceText by remember { mutableStateOf("") }
+    var taxType by remember { mutableStateOf(TaxAffectation.GRAVADO) }
     var unitMenuExpanded by remember { mutableStateOf(false) }
 
     val selectedUnit = SunatUnits.byCode(unitCode)
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("+ Venta Libre", color = DagusNavy, fontWeight = FontWeight.Bold) },
+        title = { Text("+ Servicio / Venta Libre", color = DagusNavy, fontWeight = FontWeight.Bold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    "Agrega un producto o servicio no registrado en el catálogo.",
+                    "Cobra un servicio técnico, mano de obra o artículo sin inventario.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 OutlinedTextField(
                     value = description,
                     onValueChange = { description = it },
-                    label = { Text("Descripción del producto / servicio") },
+                    label = { Text("Descripción del servicio o producto") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().testTag("free_sale_desc_input")
                 )
@@ -734,6 +908,20 @@ private fun FreeSaleDialog(
                         }
                     }
                 }
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Afectación IGV (SUNAT)", style = MaterialTheme.typography.labelMedium, color = DagusNavy)
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        TaxAffectation.entries.forEachIndexed { idx, t ->
+                            SegmentedButton(
+                                selected = taxType == t,
+                                onClick = { taxType = t },
+                                shape = SegmentedButtonDefaults.itemShape(idx, TaxAffectation.entries.size)
+                            ) {
+                                Text(t.shortLabel, maxLines = 1, style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
                         value = quantityText,
@@ -746,7 +934,7 @@ private fun FreeSaleDialog(
                     OutlinedTextField(
                         value = priceText,
                         onValueChange = { priceText = it },
-                        label = { Text("Precio ($currency)") },
+                        label = { Text("Precio final ($currency)") },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         modifier = Modifier.weight(1f)
@@ -760,7 +948,7 @@ private fun FreeSaleDialog(
                     val q = quantityText.replace(",", ".").toDoubleOrNull() ?: 0.0
                     val p = priceText.replace(",", ".").toDoubleOrNull() ?: -1.0
                     if (description.isNotBlank() && q > 0.0 && p >= 0.0) {
-                        onAdd(description, unitCode, q, p)
+                        onAdd(description, unitCode, q, p, taxType, unitCode == "ZZ")
                     }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = EmeraldPrimary),

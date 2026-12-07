@@ -3,6 +3,7 @@ package com.example.dagus.ui.viewmodel
 import android.app.Application
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -18,16 +19,26 @@ import com.example.dagus.data.local.StoreSettingsEntity
 import com.example.dagus.data.model.CartItem
 import com.example.dagus.data.model.CustomerDocType
 import com.example.dagus.data.model.CustomerLookupResult
+import com.example.dagus.data.model.DispatchGuideInfo
 import com.example.dagus.data.model.PaymentMethod
 import com.example.dagus.data.model.PosDashboardSnapshot
+import com.example.dagus.data.model.PosDocumentType
 import com.example.dagus.data.model.ProductWithDetails
 import com.example.dagus.data.model.SaleWithItems
 import com.example.dagus.data.model.StockAlertSummary
+import com.example.dagus.data.model.SunatTaxBreakdown
+import com.example.dagus.data.model.SunatTaxCalculator
+import com.example.dagus.data.model.TaxAffectation
 import com.example.dagus.data.model.UserRole
 import com.example.dagus.data.repository.DagusStorageService
 import com.example.dagus.data.repository.RoomDagusStorageService
+import com.example.dagus.data.service.ApisPeruBillingService
+import com.example.dagus.data.service.CatalogExcelService
+import com.example.dagus.data.service.ExcelExportOutcome
+import com.example.dagus.data.service.ExcelImportSummary
 import com.example.dagus.data.service.ExternalIntegrationService
 import com.example.dagus.data.service.RealtimeConnectionState
+import com.example.dagus.data.service.ReceiptPrintService
 import com.example.dagus.data.service.SupabaseConfigResolver
 import com.example.dagus.data.service.SupabaseRealtimeClient
 import kotlinx.coroutines.Dispatchers
@@ -74,6 +85,11 @@ data class CloudSyncUiState(
 
 data class PosCartUiState(
     val items: List<CartItem> = emptyList(),
+    val documentType: PosDocumentType = PosDocumentType.NOTA_VENTA,
+    val quoteValidityDays: String = "7",
+    val convertedFromQuote: String? = null,
+    val dispatchGuide: DispatchGuideInfo = DispatchGuideInfo(),
+    val deductStockOnDispatch: Boolean = true,
     val docType: CustomerDocType = CustomerDocType.SIN_DOCUMENTO,
     val docNumber: String = "",
     val customerName: String = "",
@@ -89,8 +105,11 @@ data class PosCartUiState(
     val amountReceivedInput: String = "",
     val isProcessingSale: Boolean = false
 ) {
+    val sunatBreakdown: SunatTaxBreakdown
+        get() = SunatTaxCalculator.breakdownFromCart(items)
+
     val totalAmount: Double
-        get() = items.sumOf { it.subtotal }
+        get() = sunatBreakdown.totalAmount
 
     val itemCount: Int
         get() = items.size
@@ -99,7 +118,10 @@ data class PosCartUiState(
         get() = amountReceivedInput.replace(",", ".").toDoubleOrNull() ?: totalAmount
 
     val changeDue: Double
-        get() = if (paymentMethod == PaymentMethod.EFECTIVO) {
+        get() = if (documentType != PosDocumentType.COTIZACION &&
+            documentType != PosDocumentType.GUIA_REMISION &&
+            paymentMethod == PaymentMethod.EFECTIVO
+        ) {
             (parsedAmountReceived - totalAmount).coerceAtLeast(0.0)
         } else 0.0
 }
@@ -139,6 +161,12 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _cloudSyncState = MutableStateFlow(CloudSyncUiState())
     val cloudSyncState: StateFlow<CloudSyncUiState> = _cloudSyncState.asStateFlow()
+
+    private val _pendingNewProductBarcode = MutableStateFlow<String?>(null)
+    val pendingNewProductBarcode: StateFlow<String?> = _pendingNewProductBarcode.asStateFlow()
+
+    private val _sendingSunatSaleIds = MutableStateFlow<Set<Long>>(emptySet())
+    val sendingSunatSaleIds: StateFlow<Set<Long>> = _sendingSunatSaleIds.asStateFlow()
 
     private var autoLookupJob: Job? = null
     private var realtimePullJob: Job? = null
@@ -271,7 +299,10 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
             _cloudSyncState.update { it.copy(isConfigured = configured, isSyncing = true) }
 
             val res = withContext(Dispatchers.IO) {
-                storage.syncAllWithSupabase()
+                val r = storage.syncAllWithSupabase()
+                val refreshedSettings = database.dagusDao().getSettings() ?: currentSettings
+                cacheRemoteLogoIfNeeded(refreshedSettings)
+                r
             }
             _cloudSyncState.update {
                 it.copy(
@@ -515,6 +546,7 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
 
     fun addProductVariantToCart(product: ProductWithDetails, variant: ProductVariantEntity) {
         val key = "P_${product.product.id}_V_${variant.id}"
+        val productTax = TaxAffectation.fromCode(product.product.taxType)
         _cartState.update { state ->
             val existingIdx = state.items.indexOfFirst { it.cartKey == key }
             val updated = if (existingIdx >= 0) {
@@ -535,6 +567,8 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
                     appliedUnitPrice = variant.salePrice,
                     conversionFactor = variant.conversionFactor,
                     isFreeSale = false,
+                    isService = product.product.isService,
+                    taxType = productTax,
                     availableVariants = product.variants
                 )
             }
@@ -547,7 +581,9 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
         description: String,
         unitCode: String,
         quantity: Double,
-        unitPrice: Double
+        unitPrice: Double,
+        taxType: TaxAffectation = TaxAffectation.GRAVADO,
+        isService: Boolean = true
     ) {
         val cleanDesc = description.trim()
         if (cleanDesc.isEmpty() || quantity <= 0.0 || unitPrice < 0.0) return
@@ -559,18 +595,123 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
                     productId = null,
                     variantId = null,
                     description = cleanDesc,
-                    variantName = "Venta Libre",
+                    variantName = if (isService) "Servicio" else "Venta Libre",
                     unitCode = unitCode,
                     quantity = quantity,
                     catalogUnitPrice = unitPrice,
                     appliedUnitPrice = unitPrice,
                     conversionFactor = 1.0,
                     isFreeSale = true,
+                    isService = isService,
+                    taxType = taxType,
                     availableVariants = emptyList()
                 )
             )
         }
-        showToast("Venta libre agregada a la cesta")
+        showToast("Servicio / venta libre agregado a la cesta")
+    }
+
+    fun updateCartItemTaxType(cartKey: String, taxType: TaxAffectation) {
+        _cartState.update { state ->
+            state.copy(
+                items = state.items.map {
+                    if (it.cartKey == cartKey) it.copy(taxType = taxType) else it
+                }
+            )
+        }
+    }
+
+    fun updateDocumentType(docType: PosDocumentType) {
+        val storeAddress = snapshot.value.settings.address
+        _cartState.update { current ->
+            val nextCustomerDocType = if (docType == PosDocumentType.FACTURA &&
+                current.docType != CustomerDocType.RUC
+            ) {
+                CustomerDocType.RUC
+            } else current.docType
+
+            val nextGuide = if (docType == PosDocumentType.GUIA_REMISION) {
+                current.dispatchGuide.copy(
+                    puntoPartida = current.dispatchGuide.puntoPartida.ifBlank { storeAddress },
+                    puntoLlegada = current.dispatchGuide.puntoLlegada.ifBlank { current.customerAddress }
+                )
+            } else current.dispatchGuide
+
+            current.copy(
+                documentType = docType,
+                docType = nextCustomerDocType,
+                dispatchGuide = nextGuide
+            )
+        }
+    }
+
+    fun updateQuoteValidityDays(days: String) {
+        _cartState.update { it.copy(quoteValidityDays = days.filter { ch -> ch.isDigit() }.take(3)) }
+    }
+
+    fun updateDispatchGuide(guide: DispatchGuideInfo) {
+        _cartState.update { it.copy(dispatchGuide = guide) }
+    }
+
+    fun updateDeductStockOnDispatch(deduct: Boolean) {
+        _cartState.update { it.copy(deductStockOnDispatch = deduct) }
+    }
+
+    fun loadQuoteIntoCart(quote: SaleWithItems, targetDocType: PosDocumentType) {
+        autoLookupJob?.cancel()
+        val catalogProducts = snapshot.value.products
+        val storeAddress = snapshot.value.settings.address
+        val sale = quote.sale
+
+        val mappedItems = quote.items.mapIndexed { idx, saleItem ->
+            val matchedProduct = saleItem.productId?.let { pid ->
+                catalogProducts.firstOrNull { it.product.id == pid }
+            }
+            val availableVars = matchedProduct?.variants.orEmpty()
+            val isServiceItem = matchedProduct?.product?.isService == true ||
+                saleItem.unitCode.equals("ZZ", ignoreCase = true)
+            CartItem(
+                cartKey = "QUOTE_${sale.id}_${idx}_${System.nanoTime()}",
+                productId = matchedProduct?.product?.id ?: saleItem.productId,
+                variantId = saleItem.variantId,
+                description = saleItem.description,
+                variantName = saleItem.variantName,
+                unitCode = saleItem.unitCode,
+                quantity = saleItem.quantity,
+                catalogUnitPrice = saleItem.catalogUnitPrice,
+                appliedUnitPrice = saleItem.appliedUnitPrice,
+                conversionFactor = saleItem.conversionFactor,
+                isFreeSale = saleItem.isFreeSale,
+                isService = isServiceItem,
+                taxType = TaxAffectation.fromCode(saleItem.taxType),
+                availableVariants = availableVars
+            )
+        }
+
+        val parsedDocType = runCatching { CustomerDocType.valueOf(sale.customerDocType) }
+            .getOrDefault(CustomerDocType.SIN_DOCUMENTO)
+        val effectiveDocType = if (targetDocType == PosDocumentType.FACTURA) {
+            CustomerDocType.RUC
+        } else parsedDocType
+
+        _cartState.value = PosCartUiState(
+            items = mappedItems,
+            documentType = targetDocType,
+            convertedFromQuote = sale.fullNumber,
+            dispatchGuide = if (targetDocType == PosDocumentType.GUIA_REMISION) {
+                DispatchGuideInfo(
+                    motivoTraslado = "Venta",
+                    puntoPartida = storeAddress,
+                    puntoLlegada = sale.customerAddress
+                )
+            } else DispatchGuideInfo(),
+            docType = effectiveDocType,
+            docNumber = sale.customerDocNumber,
+            customerName = if (sale.customerName == "CLIENTE VARIOS") "" else sale.customerName,
+            customerAddress = sale.customerAddress,
+            customerWhatsapp = sale.customerWhatsapp
+        )
+        showToast("Cotización ${sale.fullNumber} cargada como ${targetDocType.shortLabel}")
     }
 
     fun updateCartItemQuantity(cartKey: String, newQty: Double) {
@@ -825,34 +966,65 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
     fun confirmSale(onSuccess: () -> Unit = {}) {
         val currentUser = _authState.value.currentUser
         if (currentUser == null) {
-            showToast("Inicia sesión para registrar una venta")
+            showToast("Inicia sesión para registrar una operación")
             return
         }
         val state = _cartState.value
         if (state.items.isEmpty() || state.isProcessingSale) return
-        val total = state.totalAmount
-        val received = if (state.paymentMethod == PaymentMethod.EFECTIVO) {
-            state.amountReceivedInput.replace(",", ".").toDoubleOrNull() ?: total
-        } else total
 
-        if (state.paymentMethod == PaymentMethod.EFECTIVO && received + 0.001 < total) {
+        val docType = state.documentType
+        val cleanDigits = state.docNumber.filter { it.isDigit() }
+        if (docType == PosDocumentType.FACTURA && cleanDigits.length != 11) {
+            showToast("Para emitir Factura, ingresa un RUC válido de 11 dígitos.")
+            return
+        }
+        if (docType == PosDocumentType.FACTURA && state.customerName.isBlank()) {
+            showToast("Para emitir Factura, consulta o ingresa la Razón Social del cliente.")
+            return
+        }
+        if (docType == PosDocumentType.GUIA_REMISION) {
+            if (state.dispatchGuide.puntoPartida.isBlank() || state.dispatchGuide.puntoLlegada.isBlank()) {
+                showToast("Completa el Punto de Partida y Punto de Llegada para la Guía de Remisión.")
+                return
+            }
+        }
+
+        val total = state.totalAmount
+        val needsPaymentValidation = docType != PosDocumentType.COTIZACION &&
+            docType != PosDocumentType.GUIA_REMISION
+        val received = if (!needsPaymentValidation || state.paymentMethod != PaymentMethod.EFECTIVO) {
+            total
+        } else {
+            state.amountReceivedInput.replace(",", ".").toDoubleOrNull() ?: total
+        }
+
+        if (needsPaymentValidation && state.paymentMethod == PaymentMethod.EFECTIVO && received + 0.001 < total) {
             showToast("El monto recibido es menor al total a cobrar")
             return
         }
+
+        val validityDays = if (docType == PosDocumentType.COTIZACION) {
+            (state.quoteValidityDays.toIntOrNull() ?: 7).coerceAtLeast(1)
+        } else null
 
         viewModelScope.launch {
             _cartState.update { it.copy(isProcessingSale = true) }
             try {
                 val saleWithItems = storage.completeSale(
                     cartItems = state.items,
-                    customerDocType = state.docType,
+                    documentType = docType,
+                    customerDocType = if (docType == PosDocumentType.FACTURA) CustomerDocType.RUC else state.docType,
                     customerDocNumber = state.docNumber,
                     customerName = state.customerName,
                     customerAddress = state.customerAddress,
                     customerWhatsapp = state.customerWhatsapp,
                     paymentMethod = state.paymentMethod,
                     amountReceived = received,
-                    attendedBy = currentUser.displayName
+                    attendedBy = currentUser.displayName,
+                    validityDays = validityDays,
+                    dispatchGuide = if (docType == PosDocumentType.GUIA_REMISION) state.dispatchGuide else null,
+                    deductStockOnDispatch = state.deductStockOnDispatch,
+                    convertedFromQuote = state.convertedFromQuote
                 )
                 val cleanDoc = state.docNumber.filter { it.isDigit() }
                 if ((cleanDoc.length == 8 || cleanDoc.length == 11) && state.customerName.isNotBlank()) {
@@ -874,9 +1046,49 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
                 _cartState.value = PosCartUiState()
                 _activeReceipt.value = saleWithItems
                 onSuccess()
+
+                if (snapshot.value.settings.sunatEnabled &&
+                    ApisPeruBillingService.shouldSendToSunat(docType)
+                ) {
+                    dispatchToSunatAsync(saleWithItems)
+                }
             } catch (e: Exception) {
                 _cartState.update { it.copy(isProcessingSale = false) }
-                showToast("Error al registrar venta: ${e.localizedMessage}")
+                showToast("Error al emitir documento: ${e.localizedMessage}")
+            }
+        }
+    }
+
+    fun retrySunatSend(saleWithItems: SaleWithItems) {
+        if (!ApisPeruBillingService.shouldSendToSunat(saleWithItems.documentType)) {
+            showToast("Nota de Venta y Cotización son documentos internos (no se envían a SUNAT).")
+            return
+        }
+        dispatchToSunatAsync(saleWithItems)
+    }
+
+    private fun dispatchToSunatAsync(saleWithItems: SaleWithItems) {
+        val saleId = saleWithItems.sale.id
+        if (saleId in _sendingSunatSaleIds.value) return
+        viewModelScope.launch {
+            _sendingSunatSaleIds.update { it + saleId }
+            try {
+                val updated = withContext(Dispatchers.IO) {
+                    storage.sendSaleToSunat(saleWithItems)
+                }
+                if (_activeReceipt.value?.sale?.id == saleId) {
+                    _activeReceipt.value = updated
+                }
+                val sb = updated.notesMetadata.sunatBilling
+                if (sb != null) {
+                    if (sb.sunatAccepted) {
+                        showToast("SUNAT: ${sb.cdrDescription.ifBlank { "Comprobante aceptado" }}")
+                    } else if (sb.errorMessage.isNotBlank()) {
+                        showToast("Error SUNAT: ${sb.errorMessage}")
+                    }
+                }
+            } finally {
+                _sendingSunatSaleIds.update { it - saleId }
             }
         }
     }
@@ -942,6 +1154,86 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             storage.deleteProduct(productId)
             showToast("Producto eliminado")
+        }
+    }
+
+    // --- Barcode Helpers & Excel (.xlsx) Import / Export ---
+
+    fun findProductByBarcode(code: String): Pair<ProductWithDetails, ProductVariantEntity?>? {
+        val clean = code.trim()
+        if (clean.isEmpty()) return null
+        val products = snapshot.value.products
+        // Prefer exact variant barcode match first
+        for (prod in products) {
+            val matchedVariant = prod.variants.firstOrNull {
+                it.barcode?.trim()?.equals(clean, ignoreCase = true) == true
+            }
+            if (matchedVariant != null) {
+                return prod to matchedVariant
+            }
+        }
+        // Fallback to product primary barcode
+        val matchedProd = products.firstOrNull {
+            it.product.barcode?.trim()?.equals(clean, ignoreCase = true) == true
+        } ?: return null
+        return matchedProd to null
+    }
+
+    fun requestCreateProductWithBarcode(barcode: String) {
+        _pendingNewProductBarcode.value = barcode.trim()
+    }
+
+    fun consumePendingNewProductBarcode(): String? {
+        val code = _pendingNewProductBarcode.value
+        _pendingNewProductBarcode.value = null
+        return code
+    }
+
+    fun downloadExcelTemplate(onComplete: (Result<ExcelExportOutcome>) -> Unit) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val table = CatalogExcelService.buildTemplateTable()
+                    CatalogExcelService.exportToDownloadsAndCache(
+                        context = getApplication(),
+                        baseFileName = "plantilla_catalogo_dagus.xlsx",
+                        table = table
+                    )
+                }
+            }
+            onComplete(res)
+        }
+    }
+
+    fun exportCatalogExcel(onComplete: (Result<ExcelExportOutcome>) -> Unit) {
+        viewModelScope.launch {
+            val products = snapshot.value.products
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val table = CatalogExcelService.buildCatalogTable(products)
+                    CatalogExcelService.exportToDownloadsAndCache(
+                        context = getApplication(),
+                        baseFileName = CatalogExcelService.timestampedFileName("catalogo_dagus"),
+                        table = table
+                    )
+                }
+            }
+            onComplete(res)
+        }
+    }
+
+    fun importCatalogExcel(uri: Uri, onComplete: (Result<ExcelImportSummary>) -> Unit) {
+        if (!requireAdmin("importar catálogo desde Excel")) return
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val stream = getApplication<Application>().contentResolver.openInputStream(uri)
+                        ?: throw IllegalStateException("No se pudo abrir el archivo seleccionado.")
+                    val rows = stream.use { CatalogExcelService.readXlsxFromStream(it) }
+                    storage.importCatalogFromExcelRows(rows)
+                }
+            }
+            onComplete(res)
         }
     }
 
@@ -1017,6 +1309,76 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val res = integrations.sendViaWhatsAppWebhookIfConfigured(phone, sale, snapshot.value.settings)
             onDone(res.getOrElse { it.localizedMessage ?: "Error en webhook WhatsApp" })
+        }
+    }
+
+    // --- Store Logo (320px PNG + Supabase Storage productos-imagenes/logo-comercio.png) ---
+
+    fun updateStoreLogoFromUri(uri: Uri) {
+        if (!requireAdmin("cambiar el logo del comercio")) return
+        viewModelScope.launch {
+            val savedMsg = withContext(Dispatchers.IO) {
+                runCatching {
+                    val stream = getApplication<Application>().contentResolver.openInputStream(uri)
+                        ?: throw IllegalStateException("No se pudo abrir la imagen seleccionada.")
+                    val original = stream.use { BitmapFactory.decodeStream(it) }
+                        ?: throw IllegalArgumentException("Formato de imagen no válido.")
+                    val maxDim = maxOf(original.width, original.height)
+                    val scaled = if (maxDim > 320) {
+                        val scale = 320f / maxDim.toFloat()
+                        Bitmap.createScaledBitmap(
+                            original,
+                            (original.width * scale).toInt().coerceAtLeast(1),
+                            (original.height * scale).toInt().coerceAtLeast(1),
+                            true
+                        )
+                    } else {
+                        original
+                    }
+                    val outFile = ReceiptPrintService.localLogoFile(getApplication())
+                    FileOutputStream(outFile).use { fos ->
+                        scaled.compress(Bitmap.CompressFormat.PNG, 95, fos)
+                    }
+                    if (scaled !== original) scaled.recycle()
+                    original.recycle()
+                    storage.saveAndUploadStoreLogo(outFile.absolutePath).getOrThrow()
+                }
+            }
+            savedMsg.onSuccess { msg -> showToast(msg) }
+                .onFailure { err -> showToast("Error al guardar logo: ${err.localizedMessage}") }
+        }
+    }
+
+    fun removeStoreLogo() {
+        if (!requireAdmin("quitar el logo del comercio")) return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val f = ReceiptPrintService.localLogoFile(getApplication())
+                    if (f.exists()) f.delete()
+                }
+                storage.removeStoreLogo()
+            }
+            showToast("Logo eliminado")
+        }
+    }
+
+    private fun cacheRemoteLogoIfNeeded(settings: StoreSettingsEntity) {
+        val url = settings.logoUri.trim()
+        if (!url.startsWith("https://", ignoreCase = true)) return
+        val localFile = ReceiptPrintService.localLogoFile(getApplication())
+        if (localFile.exists() && localFile.length() > 0L) return
+        runCatching {
+            val client = okhttp3.OkHttpClient()
+            val req = okhttp3.Request.Builder().url(url).get().build()
+            client.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val bytes = resp.body?.bytes()
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        localFile.writeBytes(bytes)
+                    }
+                }
+            }
         }
     }
 

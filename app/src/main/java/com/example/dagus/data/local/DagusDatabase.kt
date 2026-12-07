@@ -23,7 +23,7 @@ import com.example.dagus.data.service.PasswordSecurity
         CustomerCacheEntity::class,
         PendingSyncEntity::class
     ],
-    version = 4,
+    version = 6,
     exportSchema = false
 )
 abstract class DagusDatabase : RoomDatabase() {
@@ -96,6 +96,40 @@ abstract class DagusDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE products ADD COLUMN isService INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE products ADD COLUMN taxType TEXT NOT NULL DEFAULT 'GRAVADO'")
+                db.execSQL("ALTER TABLE sale_items ADD COLUMN taxType TEXT NOT NULL DEFAULT 'GRAVADO'")
+                db.execSQL("ALTER TABLE sale_items ADD COLUMN igvAmount REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE store_settings ADD COLUMN quoteSeries TEXT NOT NULL DEFAULT 'COT1'")
+                db.execSQL("ALTER TABLE store_settings ADD COLUMN nextQuoteCorrelative INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE store_settings ADD COLUMN guiaSeries TEXT NOT NULL DEFAULT 'T001'")
+                db.execSQL("ALTER TABLE store_settings ADD COLUMN nextGuiaCorrelative INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE store_settings ADD COLUMN logoUri TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
+        private val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE store_settings ADD COLUMN razonSocial TEXT NOT NULL DEFAULT 'AYALA LOPEZ GERMAN NILO'"
+                )
+                db.execSQL(
+                    """
+                    UPDATE store_settings
+                    SET ruc = CASE WHEN ruc = '1032486228' OR ruc = '' THEN '10324862281' ELSE ruc END,
+                        address = CASE WHEN address = 'Plaza de Armas de Lucma s/n' OR address = '' THEN 'Plaza de armas s/n - Lucma' ELSE address END,
+                        sunatEnabled = CASE WHEN sunatApiToken = '' THEN 1 ELSE sunatEnabled END,
+                        sunatApiUrl = CASE WHEN sunatApiUrl = '' THEN 'https://facturacion.apisperu.com/api/v1' ELSE sunatApiUrl END,
+                        sunatApiToken = CASE WHEN sunatApiToken = '' THEN ? ELSE sunatApiToken END
+                    WHERE id = 1
+                    """.trimIndent(),
+                    arrayOf(com.example.dagus.data.model.ApisPeruBillingDefaults.DEFAULT_SUNAT_API_TOKEN)
+                )
+            }
+        }
+
         fun getInstance(context: Context): DagusDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -103,7 +137,7 @@ abstract class DagusDatabase : RoomDatabase() {
                     DagusDatabase::class.java,
                     "dagus_pos_local.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                     .fallbackToDestructiveMigration(true)
                     .build()
                     .also { INSTANCE = it }
@@ -114,20 +148,43 @@ abstract class DagusDatabase : RoomDatabase() {
 
 object DagusDemoSeeder {
     suspend fun seedIfEmpty(dao: DagusDao) {
-        if (dao.getSettings() == null) {
+        val existingSettings = dao.getSettings()
+        if (existingSettings == null) {
             dao.upsertSettings(
                 StoreSettingsEntity(
                     id = 1,
-                    tradeName = "DAGUS",
-                    ruc = "1032486228",
-                    address = "Plaza de Armas de Lucma s/n",
+                    tradeName = com.example.dagus.data.model.ApisPeruBillingDefaults.DEFAULT_TRADE_NAME,
+                    razonSocial = com.example.dagus.data.model.ApisPeruBillingDefaults.DEFAULT_RAZON_SOCIAL,
+                    ruc = com.example.dagus.data.model.ApisPeruBillingDefaults.DEFAULT_RUC,
+                    address = com.example.dagus.data.model.ApisPeruBillingDefaults.DEFAULT_ADDRESS,
                     currencySymbol = "S/",
                     internalSeries = "NV01",
                     nextInternalCorrelative = 2,
-                    sunatEnabled = false,
+                    sunatEnabled = true,
+                    sunatApiUrl = com.example.dagus.data.model.ApisPeruBillingDefaults.DEFAULT_SUNAT_API_URL,
+                    sunatApiToken = com.example.dagus.data.model.ApisPeruBillingDefaults.DEFAULT_SUNAT_API_TOKEN,
                     boletaSeries = "B001",
                     facturaSeries = "F001",
+                    quoteSeries = "COT1",
+                    guiaSeries = "T001",
                     whatsappDefaultCountryCode = "+51"
+                )
+            )
+        } else if (existingSettings.sunatApiToken.isBlank() && existingSettings.sunatApiUrl.isBlank()) {
+            dao.upsertSettings(
+                existingSettings.copy(
+                    ruc = if (existingSettings.ruc == "1032486228" || existingSettings.ruc.isBlank()) {
+                        com.example.dagus.data.model.ApisPeruBillingDefaults.DEFAULT_RUC
+                    } else existingSettings.ruc,
+                    razonSocial = existingSettings.razonSocial.ifBlank {
+                        com.example.dagus.data.model.ApisPeruBillingDefaults.DEFAULT_RAZON_SOCIAL
+                    },
+                    address = if (existingSettings.address == "Plaza de Armas de Lucma s/n" || existingSettings.address.isBlank()) {
+                        com.example.dagus.data.model.ApisPeruBillingDefaults.DEFAULT_ADDRESS
+                    } else existingSettings.address,
+                    sunatEnabled = true,
+                    sunatApiUrl = com.example.dagus.data.model.ApisPeruBillingDefaults.DEFAULT_SUNAT_API_URL,
+                    sunatApiToken = com.example.dagus.data.model.ApisPeruBillingDefaults.DEFAULT_SUNAT_API_TOKEN
                 )
             )
         }

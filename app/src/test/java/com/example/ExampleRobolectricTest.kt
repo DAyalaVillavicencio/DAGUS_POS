@@ -7,20 +7,42 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
+import androidx.room.Room
+import com.example.dagus.data.local.DagusDatabase
 import com.example.dagus.data.local.ProductEntity
 import com.example.dagus.data.local.ProductVariantEntity
 import com.example.dagus.data.local.SaleEntity
 import com.example.dagus.data.local.SaleItemEntity
+import com.example.dagus.data.local.StoreSettingsEntity
+import com.example.dagus.data.model.ApisPeruBillingDefaults
+import com.example.dagus.data.model.CartItem
 import com.example.dagus.data.model.CustomerDocType
+import com.example.dagus.data.model.DispatchGuideInfo
+import com.example.dagus.data.model.DocumentNotesHelper
+import com.example.dagus.data.model.DocumentNotesMetadata
+import com.example.dagus.data.model.PaymentMethod
+import com.example.dagus.data.model.PosDocumentType
+import com.example.dagus.data.model.SaleWithItems
+import com.example.dagus.data.model.SunatBillingResult
+import com.example.dagus.data.model.SunatTaxBreakdown
+import com.example.dagus.data.model.SunatTaxCalculator
+import com.example.dagus.data.model.TaxAffectation
+import com.example.dagus.data.repository.RoomDagusStorageService
+import com.example.dagus.data.service.ApisPeruBillingService
+import com.example.dagus.data.service.CatalogExcelService
+import com.example.dagus.data.service.ExcelProductRow
 import com.example.dagus.data.service.ExternalIntegrationService
 import com.example.dagus.data.service.PasswordSecurity
 import com.example.dagus.data.service.SupabaseCloudService
 import com.example.dagus.data.service.SupabaseConfigResolver
 import com.example.dagus.data.service.SupabaseRealtimeClient
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -28,6 +50,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w1280dp-h800dp-land-xhdpi")
@@ -53,8 +77,15 @@ class ExampleRobolectricTest {
             composeTestRule.onAllNodesWithTag("rail_pos_screen").fetchSemanticsNodes().isNotEmpty()
         }
 
+        // POS search barcode scan button is visible
+        assertTrue(composeTestRule.onAllNodesWithTag("pos_barcode_scan_button").fetchSemanticsNodes().isNotEmpty())
+
         composeTestRule.onNodeWithTag("rail_catalog_screen").performClick()
         composeTestRule.waitForIdle()
+        // Catalog Excel menu and search barcode scan buttons are visible for Admin
+        assertTrue(composeTestRule.onAllNodesWithTag("catalog_excel_menu_button").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithTag("catalog_search_scan_button").fetchSemanticsNodes().isNotEmpty())
+
         composeTestRule.onNodeWithTag("rail_stock_screen").performClick()
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("rail_history_screen").performClick()
@@ -167,5 +198,649 @@ class ExampleRobolectricTest {
         assertEquals("phx_join", joinJson.getString("event"))
         val changes = joinJson.getJSONObject("payload").getJSONObject("config").getJSONArray("postgres_changes")
         assertEquals(7, changes.length())
+    }
+
+    @Test
+    fun `excel xlsx write and read round-trip preserves 11 web columns, IGV affectation, ZZ service unit, and serial dates`() {
+        val rows = listOf(
+            CatalogExcelService.HEADERS,
+            listOf(
+                "7759990001112",
+                "Fideos Tallarín 500g",
+                "Abarrotes",
+                "Pastas",
+                "KG",
+                "2.80",
+                "3.80",
+                "24",
+                "6",
+                "2027-08-15",
+                "GRAVADO"
+            ),
+            listOf(
+                "7759990002228",
+                "Llave Stilson 12\"",
+                "Herramientas",
+                "Gasfitería",
+                "UND",
+                "18.50",
+                "25.00",
+                "10",
+                "3",
+                "46568", // Excel serial date (2027-06-30)
+                "EXONERADO"
+            ),
+            listOf(
+                "",
+                "Instalación Eléctrica Domiciliaria",
+                "Servicios",
+                "Instalación",
+                "ZZ",
+                "0.00",
+                "80.00",
+                "0",
+                "0",
+                "",
+                "INAFECTO"
+            )
+        )
+
+        val baos = ByteArrayOutputStream()
+        CatalogExcelService.writeXlsxToStream(rows, baos)
+        val parsed = CatalogExcelService.readXlsxFromStream(ByteArrayInputStream(baos.toByteArray()))
+
+        assertEquals(3, parsed.size)
+        assertEquals("7759990001112", parsed[0].barcode)
+        assertEquals("Fideos Tallarín 500g", parsed[0].name)
+        assertEquals("Abarrotes", parsed[0].categoryName)
+        assertEquals("Pastas", parsed[0].subcategoryName)
+        assertEquals("KGM", parsed[0].baseUnitCode)
+        assertEquals(2.80, parsed[0].costPrice, 0.001)
+        assertEquals(3.80, parsed[0].salePrice, 0.001)
+        assertEquals(24.0, parsed[0].initialStock, 0.001)
+        assertEquals(6.0, parsed[0].minStockAlert, 0.001)
+        assertEquals("2027-08-15", parsed[0].expiryDateIso)
+        assertEquals("GRAVADO", parsed[0].taxType)
+
+        assertEquals("NIU", parsed[1].baseUnitCode)
+        assertEquals("2027-06-30", parsed[1].expiryDateIso)
+        assertEquals("EXONERADO", parsed[1].taxType)
+
+        assertEquals("ZZ", parsed[2].baseUnitCode)
+        assertEquals("INAFECTO", parsed[2].taxType)
+    }
+
+    @Test
+    fun `importCatalogFromExcelRows creates categories, updates existing products, and creates stock batches`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, DagusDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val storage = RoomDagusStorageService(db.dagusDao())
+            storage.initializeIfNeeded()
+
+            val importRows = listOf(
+                // Existing product by barcode -> should update price and add batch
+                ExcelProductRow(
+                    rowNumber = 2,
+                    barcode = "7750101000015",
+                    name = "Arroz Extra Finca Perú",
+                    categoryName = "Abarrotes",
+                    subcategoryName = "Granos y Cereales",
+                    baseUnitCode = "KGM",
+                    costPrice = 3.75,
+                    salePrice = 4.90,
+                    initialStock = 30.0,
+                    minStockAlert = 25.0,
+                    expiryDateIso = "2027-12-31"
+                ),
+                // Brand new category, subcategory, product, and batch
+                ExcelProductRow(
+                    rowNumber = 3,
+                    barcode = "7758881112223",
+                    name = "Galleta Vainilla Paquete x6",
+                    categoryName = "Snacks y Galletas",
+                    subcategoryName = "Dulces",
+                    baseUnitCode = "PK",
+                    costPrice = 2.40,
+                    salePrice = 3.50,
+                    initialStock = 18.0,
+                    minStockAlert = 5.0,
+                    expiryDateIso = "2027-09-10"
+                )
+            )
+
+            val summary = storage.importCatalogFromExcelRows(importRows)
+            assertEquals(1, summary.createdProducts)
+            assertEquals(1, summary.updatedProducts)
+            assertEquals(1, summary.createdCategories)
+            assertEquals(1, summary.createdSubcategories)
+            assertEquals(2, summary.createdStockBatches)
+            assertEquals(0, summary.skippedRows)
+
+            val snap = storage.observeSnapshot().first()
+            val updatedArroz = snap.products.firstOrNull { it.product.barcode == "7750101000015" }
+            assertNotNull(updatedArroz)
+            assertEquals(4.90, updatedArroz!!.variants.first { it.isDefault }.salePrice, 0.001)
+
+            val newGalleta = snap.products.firstOrNull { it.product.barcode == "7758881112223" }
+            assertNotNull(newGalleta)
+            assertEquals("Snacks y Galletas", newGalleta!!.categoryName)
+            assertEquals("Dulces", newGalleta.subcategoryName)
+            assertEquals(18.0, newGalleta.totalBaseStock, 0.001)
+            assertTrue(newGalleta.product.tracksExpiry)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `sunat tax calculator computes gravado 18 percent, exonerado, and inafecto breakdown accurately`() {
+        val items = listOf(
+            CartItem(
+                cartKey = "1",
+                productId = 1L,
+                variantId = 1L,
+                description = "Cemento Sol",
+                variantName = "Bolsa",
+                unitCode = "BG",
+                quantity = 2.0,
+                catalogUnitPrice = 59.0,
+                appliedUnitPrice = 59.0,
+                conversionFactor = 1.0,
+                taxType = TaxAffectation.GRAVADO
+            ),
+            CartItem(
+                cartKey = "2",
+                productId = 2L,
+                variantId = 2L,
+                description = "Papa Blanca",
+                variantName = "Kilo",
+                unitCode = "KGM",
+                quantity = 5.0,
+                catalogUnitPrice = 3.0,
+                appliedUnitPrice = 3.0,
+                conversionFactor = 1.0,
+                taxType = TaxAffectation.EXONERADO
+            ),
+            CartItem(
+                cartKey = "3",
+                productId = null,
+                variantId = null,
+                description = "Trámite / Servicio Inafecto",
+                variantName = "Servicio",
+                unitCode = "ZZ",
+                quantity = 1.0,
+                catalogUnitPrice = 20.0,
+                appliedUnitPrice = 20.0,
+                conversionFactor = 1.0,
+                isFreeSale = true,
+                isService = true,
+                taxType = TaxAffectation.INAFECTO
+            )
+        )
+
+        val breakdown = SunatTaxCalculator.breakdownFromCart(items)
+        // Gravado: 118.0 -> base 100.00 + igv 18.00
+        assertEquals(100.00, breakdown.opGravada, 0.001)
+        assertEquals(18.00, breakdown.igvAmount, 0.001)
+        assertEquals(15.00, breakdown.opExonerada, 0.001)
+        assertEquals(20.00, breakdown.opInafecta, 0.001)
+        assertEquals(153.00, breakdown.totalAmount, 0.001)
+    }
+
+    @Test
+    fun `multi-document emission keeps quotes non-deductible, enforces factura RUC, encodes guia metadata, and skips stock for services`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, DagusDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val storage = RoomDagusStorageService(db.dagusDao())
+            storage.initializeIfNeeded()
+
+            // Create a zero-stock service product -> should NOT trigger outOfStock alert
+            val initialSnap = storage.observeSnapshot().first()
+            val outOfStockBefore = initialSnap.alerts.outOfStockCount
+            val catId = initialSnap.categories.first().category.id
+            storage.saveProduct(
+                product = ProductEntity(
+                    name = "Armado de Tablero Eléctrico",
+                    categoryId = catId,
+                    baseUnitCode = "ZZ",
+                    costPrice = 0.0,
+                    minStockAlert = 0.0,
+                    isService = true,
+                    taxType = TaxAffectation.GRAVADO.name
+                ),
+                variants = listOf(
+                    ProductVariantEntity(
+                        productId = 0L,
+                        name = "Servicio",
+                        unitCode = "ZZ",
+                        conversionFactor = 1.0,
+                        salePrice = 120.0,
+                        isDefault = true
+                    )
+                ),
+                initialStockQty = null,
+                initialBatchNumber = null,
+                initialExpiryEpochDay = null
+            )
+
+            val snapBefore = storage.observeSnapshot().first()
+            val stockedProduct = snapBefore.products.first { !it.product.isService && it.totalBaseStock >= 10.0 }
+            val initialStock = stockedProduct.totalBaseStock
+            val serviceProduct = snapBefore.products.first { it.product.isService }
+            assertEquals(Double.POSITIVE_INFINITY, serviceProduct.availableStockForVariant(serviceProduct.variants.first()), 0.0)
+            assertEquals(com.example.dagus.data.model.StockStatus.OPTIMAL, serviceProduct.stockStatus)
+            // Service with 0 stock batches must not increase out-of-stock count
+            assertEquals(outOfStockBefore, snapBefore.alerts.outOfStockCount)
+
+            val stockedCart = CartItem(
+                cartKey = "P_${stockedProduct.product.id}",
+                productId = stockedProduct.product.id,
+                variantId = stockedProduct.variants.first().id,
+                description = stockedProduct.product.name,
+                variantName = stockedProduct.variants.first().name,
+                unitCode = stockedProduct.variants.first().unitCode,
+                quantity = 2.0,
+                catalogUnitPrice = stockedProduct.variants.first().salePrice,
+                appliedUnitPrice = stockedProduct.variants.first().salePrice,
+                conversionFactor = stockedProduct.variants.first().conversionFactor,
+                taxType = TaxAffectation.fromCode(stockedProduct.product.taxType)
+            )
+            val serviceCart = CartItem(
+                cartKey = "S_${serviceProduct.product.id}",
+                productId = serviceProduct.product.id,
+                variantId = serviceProduct.variants.first().id,
+                description = serviceProduct.product.name,
+                variantName = "Servicio",
+                unitCode = "ZZ",
+                quantity = 1.0,
+                catalogUnitPrice = 120.0,
+                appliedUnitPrice = 120.0,
+                conversionFactor = 1.0,
+                isService = true,
+                taxType = TaxAffectation.GRAVADO
+            )
+
+            // 1. COTIZACIÓN (COT1-000001) MUST NOT deduct stock
+            val quote = storage.completeSale(
+                cartItems = listOf(stockedCart, serviceCart),
+                documentType = PosDocumentType.COTIZACION,
+                customerDocType = CustomerDocType.DNI,
+                customerDocNumber = "44556677",
+                customerName = "JUAN PEREZ",
+                customerAddress = "LUCMA",
+                customerWhatsapp = "",
+                paymentMethod = PaymentMethod.EFECTIVO,
+                amountReceived = 0.0,
+                attendedBy = "Administrador DAGUS",
+                validityDays = 10
+            )
+            assertEquals("COT1-000001", quote.sale.fullNumber)
+            assertEquals(10, quote.notesMetadata.validityDays)
+            val afterQuoteStock = storage.observeSnapshot().first().products
+                .first { it.product.id == stockedProduct.product.id }.totalBaseStock
+            assertEquals(initialStock, afterQuoteStock, 0.001)
+
+            // 2. FACTURA without 11-digit RUC must fail validation
+            var facturaRejected = false
+            try {
+                storage.completeSale(
+                    cartItems = listOf(stockedCart),
+                    documentType = PosDocumentType.FACTURA,
+                    customerDocType = CustomerDocType.DNI,
+                    customerDocNumber = "12345678",
+                    customerName = "INVALIDO",
+                    customerAddress = "",
+                    customerWhatsapp = "",
+                    paymentMethod = PaymentMethod.EFECTIVO,
+                    amountReceived = 100.0,
+                    attendedBy = "Administrador DAGUS"
+                )
+            } catch (_: IllegalArgumentException) {
+                facturaRejected = true
+            }
+            assertTrue(facturaRejected)
+
+            // 3. FACTURA with valid 11-digit RUC succeeds on F001-000001 and deducts stock
+            val factura = storage.completeSale(
+                cartItems = listOf(stockedCart, serviceCart),
+                documentType = PosDocumentType.FACTURA,
+                customerDocType = CustomerDocType.RUC,
+                customerDocNumber = "20601234567",
+                customerName = "CONSTRUCTORA LUCMA SAC",
+                customerAddress = "PLAZA DE ARMAS",
+                customerWhatsapp = "",
+                paymentMethod = PaymentMethod.TRANSFERENCIA,
+                amountReceived = 0.0,
+                attendedBy = "Administrador DAGUS",
+                convertedFromQuote = quote.sale.fullNumber
+            )
+            assertEquals("F001-000001", factura.sale.fullNumber)
+            assertEquals("COT1-000001", factura.notesMetadata.convertedFromQuote)
+            val expectedDeducted = 2.0 * stockedCart.conversionFactor
+            val afterFacturaStock = storage.observeSnapshot().first().products
+                .first { it.product.id == stockedProduct.product.id }.totalBaseStock
+            assertEquals(initialStock - expectedDeducted, afterFacturaStock, 0.001)
+
+            // 4. GUÍA DE REMISIÓN (T001-000001) with deductStockOnDispatch=false preserves stock and stores guide JSON
+            val guia = storage.completeSale(
+                cartItems = listOf(stockedCart),
+                documentType = PosDocumentType.GUIA_REMISION,
+                customerDocType = CustomerDocType.RUC,
+                customerDocNumber = "20601234567",
+                customerName = "CONSTRUCTORA LUCMA SAC",
+                customerAddress = "OBRA KM 5",
+                customerWhatsapp = "",
+                paymentMethod = PaymentMethod.EFECTIVO,
+                amountReceived = 0.0,
+                attendedBy = "Administrador DAGUS",
+                dispatchGuide = DispatchGuideInfo(
+                    motivoTraslado = "Traslado entre establecimientos",
+                    puntoPartida = "Plaza de Armas Lucma",
+                    puntoLlegada = "Obra Km 5",
+                    placaVehiculo = "ABC-123",
+                    conductorDocLicencia = "44556677 / Q44556677",
+                    pesoBrutoTotalKgm = "45.5"
+                ),
+                deductStockOnDispatch = false
+            )
+            assertEquals("T001-000001", guia.sale.fullNumber)
+            assertEquals("ABC-123", guia.notesMetadata.dispatchGuide?.placaVehiculo)
+            val afterGuiaStock = storage.observeSnapshot().first().products
+                .first { it.product.id == stockedProduct.product.id }.totalBaseStock
+            assertEquals(afterFacturaStock, afterGuiaStock, 0.001)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `preloaded fiscal defaults and apisperu billing URL and token resolution match specification`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, DagusDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val storage = RoomDagusStorageService(db.dagusDao())
+            storage.initializeIfNeeded()
+            val settings = storage.observeSnapshot().first().settings
+
+            assertEquals("10324862281", settings.ruc)
+            assertEquals("AYALA LOPEZ GERMAN NILO", settings.razonSocial)
+            assertEquals("DAGUS", settings.tradeName)
+            assertEquals("Plaza de armas s/n - Lucma", settings.address)
+            assertEquals("https://facturacion.apisperu.com/api/v1", settings.sunatApiUrl)
+            assertEquals(ApisPeruBillingDefaults.DEFAULT_SUNAT_API_TOKEN, settings.sunatApiToken)
+            assertTrue(settings.sunatEnabled)
+
+            val billing = ApisPeruBillingService()
+            assertEquals("https://facturacion.apisperu.com/api/v1", billing.resolveApiBaseUrl(settings))
+            assertNull(billing.resolveApiBaseUrl(settings.copy(sunatApiUrl = "http://facturacion.apisperu.com/api/v1")))
+            assertNull(billing.resolveApiBaseUrl(settings.copy(sunatApiUrl = "https://192.168.1.10/api/v1")))
+            assertEquals(ApisPeruBillingDefaults.DEFAULT_SUNAT_API_TOKEN, billing.resolveBillingToken(settings))
+
+            assertTrue(ApisPeruBillingService.shouldSendToSunat(PosDocumentType.BOLETA))
+            assertTrue(ApisPeruBillingService.shouldSendToSunat(PosDocumentType.FACTURA))
+            assertTrue(ApisPeruBillingService.shouldSendToSunat(PosDocumentType.GUIA_REMISION))
+            assertFalse(ApisPeruBillingService.shouldSendToSunat(PosDocumentType.NOTA_VENTA))
+            assertFalse(ApisPeruBillingService.shouldSendToSunat(PosDocumentType.COTIZACION))
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `apisperu billing payload builders and CDR response parser handle invoice, despatch, and errors`() {
+        val settings = StoreSettingsEntity(
+            tradeName = ApisPeruBillingDefaults.DEFAULT_TRADE_NAME,
+            razonSocial = ApisPeruBillingDefaults.DEFAULT_RAZON_SOCIAL,
+            ruc = ApisPeruBillingDefaults.DEFAULT_RUC,
+            address = ApisPeruBillingDefaults.DEFAULT_ADDRESS,
+            sunatEnabled = true,
+            sunatApiUrl = ApisPeruBillingDefaults.DEFAULT_SUNAT_API_URL,
+            sunatApiToken = ApisPeruBillingDefaults.DEFAULT_SUNAT_API_TOKEN
+        )
+        val billing = ApisPeruBillingService()
+
+        // Factura 01 with Gravado (10), Exonerado (20), Inafecto (30)
+        val facturaSale = SaleWithItems(
+            sale = SaleEntity(
+                id = 50L,
+                series = "F001",
+                correlative = 12,
+                fullNumber = "F001-000012",
+                documentTypeLabel = "FACTURA",
+                customerDocType = "RUC",
+                customerDocNumber = "20601234567",
+                customerName = "CONSTRUCTORA LUCMA SAC",
+                customerAddress = "JR. LIMA 210",
+                totalAmount = 153.0,
+                amountReceived = 153.0,
+                changeGiven = 0.0
+            ),
+            items = listOf(
+                SaleItemEntity(
+                    saleId = 50L,
+                    productId = 1L,
+                    variantId = 1L,
+                    description = "Cemento Sol",
+                    variantName = "Bolsa",
+                    unitCode = "BG",
+                    quantity = 2.0,
+                    catalogUnitPrice = 59.0,
+                    appliedUnitPrice = 59.0,
+                    isPriceEdited = false,
+                    isFreeSale = false,
+                    conversionFactor = 1.0,
+                    subtotal = 118.0,
+                    taxType = TaxAffectation.GRAVADO.name
+                ),
+                SaleItemEntity(
+                    saleId = 50L,
+                    productId = 2L,
+                    variantId = 2L,
+                    description = "Papa Blanca",
+                    variantName = null,
+                    unitCode = "KGM",
+                    quantity = 5.0,
+                    catalogUnitPrice = 3.0,
+                    appliedUnitPrice = 3.0,
+                    isPriceEdited = false,
+                    isFreeSale = false,
+                    conversionFactor = 1.0,
+                    subtotal = 15.0,
+                    taxType = TaxAffectation.EXONERADO.name
+                ),
+                SaleItemEntity(
+                    saleId = 50L,
+                    productId = null,
+                    variantId = null,
+                    description = "Trámite Municipal",
+                    variantName = "Servicio",
+                    unitCode = "ZZ",
+                    quantity = 1.0,
+                    catalogUnitPrice = 20.0,
+                    appliedUnitPrice = 20.0,
+                    isPriceEdited = false,
+                    isFreeSale = true,
+                    conversionFactor = 1.0,
+                    subtotal = 20.0,
+                    taxType = TaxAffectation.INAFECTO.name
+                )
+            )
+        )
+
+        val invoiceJson = billing.buildInvoicePayloadJson(facturaSale, settings)
+        assertEquals("01", invoiceJson.getString("tipoDoc"))
+        assertEquals("F001", invoiceJson.getString("serie"))
+        assertEquals("12", invoiceJson.getString("correlativo"))
+        assertEquals("10324862281", invoiceJson.getJSONObject("company").getString("ruc"))
+        assertEquals("AYALA LOPEZ GERMAN NILO", invoiceJson.getJSONObject("company").getString("razonSocial"))
+        assertEquals("6", invoiceJson.getJSONObject("client").getString("tipoDoc"))
+        assertEquals(100.0, invoiceJson.getDouble("mtoOperGravadas"), 0.001)
+        assertEquals(15.0, invoiceJson.getDouble("mtoOperExoneradas"), 0.001)
+        assertEquals(20.0, invoiceJson.getDouble("mtoOperInafectas"), 0.001)
+        assertEquals(18.0, invoiceJson.getDouble("mtoIGV"), 0.001)
+        assertEquals(153.0, invoiceJson.getDouble("mtoImpVenta"), 0.001)
+
+        val details = invoiceJson.getJSONArray("details")
+        assertEquals(3, details.length())
+        assertEquals("BG", details.getJSONObject(0).getString("unidad"))
+        assertEquals(10, details.getJSONObject(0).getInt("tipAfeIgv"))
+        assertEquals(20, details.getJSONObject(1).getInt("tipAfeIgv"))
+        assertEquals("ZZ", details.getJSONObject(2).getString("unidad"))
+        assertEquals(30, details.getJSONObject(2).getInt("tipAfeIgv"))
+
+        // Guía de Remisión 09 payload
+        val guiaSale = SaleWithItems(
+            sale = SaleEntity(
+                id = 51L,
+                series = "T001",
+                correlative = 3,
+                fullNumber = "T001-000003",
+                documentTypeLabel = "GUÍA DE REMISIÓN",
+                customerDocType = "RUC",
+                customerDocNumber = "20601234567",
+                customerName = "CONSTRUCTORA LUCMA SAC",
+                totalAmount = 118.0,
+                amountReceived = 0.0,
+                changeGiven = 0.0,
+                notes = DocumentNotesHelper.encode(
+                    meta = DocumentNotesMetadata(
+                        docKind = PosDocumentType.GUIA_REMISION.name,
+                        dispatchGuide = DispatchGuideInfo(
+                            motivoTraslado = "Venta",
+                            puntoPartida = "Plaza de armas s/n - Lucma",
+                            puntoLlegada = "Obra Norte Km 4",
+                            placaVehiculo = "T1A-908",
+                            conductorDocLicencia = "44556677 / Q44556677",
+                            pesoBrutoTotalKgm = "120"
+                        )
+                    ),
+                    breakdown = SunatTaxBreakdown(
+                        opGravada = 100.0,
+                        igvAmount = 18.0,
+                        totalAmount = 118.0
+                    )
+                )
+            ),
+            items = listOf(facturaSale.items.first())
+        )
+        val despatchJson = billing.buildDespatchPayloadJson(guiaSale, settings)
+        assertEquals("2022", despatchJson.getString("version"))
+        assertEquals("09", despatchJson.getString("tipoDoc"))
+        assertEquals("T001", despatchJson.getString("serie"))
+        assertEquals("01", despatchJson.getJSONObject("envio").getString("codTraslado"))
+        assertEquals("T1A-908", despatchJson.getJSONObject("envio").getJSONObject("vehiculo").getString("placa"))
+        assertEquals(1, despatchJson.getJSONArray("details").length())
+
+        // Accepted CDR response
+        val acceptedJson = """
+            {
+              "sunatResponse": {
+                "success": true,
+                "cdrResponse": {
+                  "accepted": true,
+                  "code": "0",
+                  "description": "La Factura numero F001-000012, ha sido aceptada"
+                }
+              },
+              "hash": "abc123XYZ=="
+            }
+        """.trimIndent()
+        val okResult = billing.parseApisPeruBillingResponse(200, acceptedJson)
+        assertTrue(okResult.attempted)
+        assertTrue(okResult.sunatAccepted)
+        assertEquals("La Factura numero F001-000012, ha sido aceptada", okResult.cdrDescription)
+        assertEquals("abc123XYZ==", okResult.hash)
+
+        // Rejected / HTTP Error response
+        val errJson = """
+            {
+              "sunatResponse": {
+                "success": false,
+                "error": {
+                  "code": "2010",
+                  "message": "El RUC del emisor no esta habilitado"
+                }
+              }
+            }
+        """.trimIndent()
+        val errResult = billing.parseApisPeruBillingResponse(200, errJson)
+        assertTrue(errResult.attempted)
+        assertFalse(errResult.sunatAccepted)
+        assertTrue(errResult.errorMessage.contains("2010"))
+    }
+
+    @Test
+    fun `updateSaleSunatResult persists CDR and hash inside ventas notes JSONB without losing existing metadata`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, DagusDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val storage = RoomDagusStorageService(db.dagusDao())
+            storage.initializeIfNeeded()
+
+            val snap = storage.observeSnapshot().first()
+            val prod = snap.products.first { !it.product.isService && it.totalBaseStock >= 5.0 }
+            val variant = prod.variants.first()
+            val boleta = storage.completeSale(
+                cartItems = listOf(
+                    CartItem(
+                        cartKey = "P_${prod.product.id}",
+                        productId = prod.product.id,
+                        variantId = variant.id,
+                        description = prod.product.name,
+                        variantName = variant.name,
+                        unitCode = variant.unitCode,
+                        quantity = 1.0,
+                        catalogUnitPrice = variant.salePrice,
+                        appliedUnitPrice = variant.salePrice,
+                        conversionFactor = variant.conversionFactor,
+                        taxType = TaxAffectation.GRAVADO
+                    )
+                ),
+                documentType = PosDocumentType.BOLETA,
+                customerDocType = CustomerDocType.DNI,
+                customerDocNumber = "44556677",
+                customerName = "MARIA LOPEZ",
+                customerAddress = "LUCMA",
+                customerWhatsapp = "",
+                paymentMethod = PaymentMethod.EFECTIVO,
+                amountReceived = variant.salePrice,
+                attendedBy = "Administrador DAGUS"
+            )
+
+            val updated = storage.updateSaleSunatResult(
+                saleId = boleta.sale.id,
+                sunatResult = SunatBillingResult(
+                    attempted = true,
+                    sunatAccepted = true,
+                    cdrDescription = "La Boleta numero B001-000001, ha sido aceptada",
+                    hash = "XYZ987HASH==",
+                    errorMessage = "",
+                    sentAtMillis = 1_750_000_000_000L
+                )
+            )
+            assertNotNull(updated)
+            assertEquals(PosDocumentType.BOLETA, updated!!.documentType)
+            assertTrue(updated.notesMetadata.sunatBilling?.sunatAccepted == true)
+            assertEquals("XYZ987HASH==", updated.notesMetadata.sunatBilling?.hash)
+
+            val notesJson = JSONObject(updated.sale.notes)
+            assertEquals("BOLETA", notesJson.getString("doc_kind"))
+            assertTrue(notesJson.getBoolean("sunat_accepted"))
+            assertEquals("La Boleta numero B001-000001, ha sido aceptada", notesJson.getString("cdr_description"))
+            assertEquals("XYZ987HASH==", notesJson.getString("hash"))
+            assertNotNull(notesJson.optJSONObject("sunat_totals"))
+        } finally {
+            db.close()
+        }
     }
 }

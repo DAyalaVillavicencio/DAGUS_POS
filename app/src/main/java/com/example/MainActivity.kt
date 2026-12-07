@@ -127,6 +127,7 @@ fun DagusPosApp(
     val activeReceipt by viewModel.activeReceipt.collectAsStateWithLifecycle()
     val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
     val cloudSyncState by viewModel.cloudSyncState.collectAsStateWithLifecycle()
+    val sendingSunatSaleIds by viewModel.sendingSunatSaleIds.collectAsStateWithLifecycle()
 
     var selectedTab by rememberSaveable { mutableStateOf(DagusTab.POS) }
     val snackbarHostState = remember { SnackbarHostState() }
@@ -365,6 +366,7 @@ fun DagusPosApp(
                             cartState = cartState,
                             authState = authState,
                             onLogout = viewModel::logout,
+                            onNavigateToCatalog = { selectedTab = DagusTab.CATALOG },
                             viewModel = viewModel
                         )
                         DagusTab.CATALOG -> CatalogScreen(
@@ -383,7 +385,13 @@ fun DagusPosApp(
                             snapshot = snapshot,
                             authState = authState,
                             onLogout = viewModel::logout,
-                            onOpenReceipt = { viewModel.openReceipt(it) }
+                            onOpenReceipt = { viewModel.openReceipt(it) },
+                            onConvertQuote = { quote, targetDoc ->
+                                viewModel.loadQuoteIntoCart(quote, targetDoc)
+                                selectedTab = DagusTab.POS
+                            },
+                            sendingSunatSaleIds = sendingSunatSaleIds,
+                            onRetrySunat = viewModel::retrySunatSend
                         )
                         DagusTab.SETTINGS -> SettingsScreen(
                             settings = snapshot.settings,
@@ -396,6 +404,8 @@ fun DagusPosApp(
                             onUpdateUser = viewModel::updatePosUser,
                             onDeleteUser = viewModel::deletePosUser,
                             onSyncUsersNow = viewModel::syncUsersNow,
+                            onPickStoreLogo = viewModel::updateStoreLogoFromUri,
+                            onRemoveStoreLogo = viewModel::removeStoreLogo,
                             onLogout = viewModel::logout
                         )
                     }
@@ -412,6 +422,8 @@ fun DagusPosApp(
             onSendWebhook = { phone, sale, cb ->
                 viewModel.sendReceiptViaWebhook(phone, sale, cb)
             },
+            isSendingSunat = saleWithItems.sale.id in sendingSunatSaleIds,
+            onRetrySunat = viewModel::retrySunatSend,
             onDismiss = { viewModel.closeReceipt() }
         )
     }

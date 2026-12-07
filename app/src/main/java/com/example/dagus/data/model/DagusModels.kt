@@ -22,6 +22,7 @@ data class SunatUnit(
 object SunatUnits {
     val all: List<SunatUnit> = listOf(
         SunatUnit("NIU", "Unidad", "und"),
+        SunatUnit("ZZ", "Servicio", "serv"),
         SunatUnit("KGM", "Kilogramo", "kg"),
         SunatUnit("ARR", "Arroba", "arr"),
         SunatUnit("LTR", "Litro", "L"),
@@ -38,6 +39,281 @@ object SunatUnits {
     fun byCode(code: String): SunatUnit =
         all.firstOrNull { it.code.equals(code, ignoreCase = true) }
             ?: SunatUnit(code, code, code.lowercase(Locale.ROOT))
+}
+
+enum class TaxAffectation(val label: String, val shortLabel: String) {
+    GRAVADO("Gravado (18% IGV)", "Grav. 18%"),
+    EXONERADO("Exonerado (0% IGV)", "Exon. 0%"),
+    INAFECTO("Inafecto (0% IGV)", "Inaf. 0%");
+
+    companion object {
+        fun fromCode(raw: String?): TaxAffectation = when (raw?.trim()?.uppercase(Locale.ROOT)) {
+            "EXONERADO", "EXO" -> EXONERADO
+            "INAFECTO", "INA" -> INAFECTO
+            else -> GRAVADO
+        }
+    }
+}
+
+enum class PosDocumentType(
+    val shortLabel: String,
+    val documentTypeLabel: String,
+    val defaultSeries: String,
+    val deductsStock: Boolean
+) {
+    NOTA_VENTA("Nota de Venta", "NOTA DE VENTA", "NV01", true),
+    BOLETA("Boleta", "BOLETA DE VENTA", "B001", true),
+    FACTURA("Factura", "FACTURA", "F001", true),
+    COTIZACION("Cotización", "COTIZACIÓN", "COT1", false),
+    GUIA_REMISION("Guía Remisión", "GUÍA DE REMISIÓN REMITENTE", "T001", true);
+
+    fun resolveSeries(settings: StoreSettingsEntity): String = when (this) {
+        NOTA_VENTA -> settings.internalSeries.ifBlank { defaultSeries }
+        BOLETA -> settings.boletaSeries.ifBlank { defaultSeries }
+        FACTURA -> settings.facturaSeries.ifBlank { defaultSeries }
+        COTIZACION -> settings.quoteSeries.ifBlank { defaultSeries }
+        GUIA_REMISION -> settings.guiaSeries.ifBlank { defaultSeries }
+    }
+
+    companion object {
+        fun fromSale(sale: SaleEntity): PosDocumentType {
+            val label = sale.documentTypeLabel.uppercase(Locale.ROOT)
+            val s = sale.series.uppercase(Locale.ROOT)
+            return when {
+                label.contains("FACTURA") || s.startsWith("F") -> FACTURA
+                label.contains("BOLETA") || s.startsWith("B") -> BOLETA
+                label.contains("COTIZACI") || s.startsWith("COT") -> COTIZACION
+                label.contains("GUÍA") || label.contains("GUIA") || s.startsWith("T") -> GUIA_REMISION
+                else -> NOTA_VENTA
+            }
+        }
+    }
+}
+
+object TransferReasons {
+    val all = listOf(
+        "Venta",
+        "Traslado entre establecimientos",
+        "Compra",
+        "Devolución",
+        "Consignación",
+        "Otros"
+    )
+}
+
+data class DispatchGuideInfo(
+    val motivoTraslado: String = "Venta",
+    val puntoPartida: String = "",
+    val puntoLlegada: String = "",
+    val placaVehiculo: String = "",
+    val conductorDocLicencia: String = "",
+    val pesoBrutoTotalKgm: String = ""
+)
+
+data class SunatTaxBreakdown(
+    val opGravada: Double = 0.0,
+    val opExonerada: Double = 0.0,
+    val opInafecta: Double = 0.0,
+    val igvAmount: Double = 0.0,
+    val totalAmount: Double = 0.0
+)
+
+object ApisPeruBillingDefaults {
+    const val DEFAULT_RUC = "10324862281"
+    const val DEFAULT_RAZON_SOCIAL = "AYALA LOPEZ GERMAN NILO"
+    const val DEFAULT_TRADE_NAME = "DAGUS"
+    const val DEFAULT_ADDRESS = "Plaza de armas s/n - Lucma"
+    const val DEFAULT_SUNAT_API_URL = "https://facturacion.apisperu.com/api/v1"
+    const val DEFAULT_SUNAT_API_TOKEN =
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9.eyJ1c2VybmFtZSI6ImF5YWxhdmlsbGEzMDJAZ21haWwuY29tIiwiY29tcGFueSI6IjEwMzI0ODYyMjgxIiwiaWF0IjoxNzk2NjY4Njg5LCJleHAiOjgxMDM4Njg2ODl9.tBVgENsPm-ADwZP36QBbIycZnq3doqwn91HkXSb7pHpMVxudgpPYxDv-SHfpYWT-IafU2eqvrSCKVzmezKdmIqCb7gB-ECEmks6onRrz4PK09E2mQJHzmRDZFPiJZre1-v8KIv9MxLjBcmFJnVywSuLA_KbY8Wspy0v7rLobLZWq5ra1_ofNuhQKyCw4ckCBNkZ2EOmxSzaSv7kt9ZLs_rVoI9Q3xh59xn8FRSPMxNIBIg2qd-t104zh0YD5HnFHRyhPzxGdAQu7NDwv-LdCbldXDD3waqbOmJUbwyqV09uGqKHjF635LpRR4CjB98yBy1QbSMLW26JEh7Paj76vOo83DMAvwwnQe1siyE-IVs40fD1X2cbNyFZYtf1ECmAfE5CKxlfbnHwv5Onmrf6IqwSwnsKjq-JgON1HUnHp4tSP4l-WaEd2qNb4iragZ0qKXD9nRECZYeC2tF1lKjGLYnS9hktlM7HehtRPvvJs2Ymx_rtvXVDPO_ZDOlrfM8O7q7_gkJiDo_DqjYyEN7npP62x3iretDXKxdN2J6_YwZptNMMx5eV4KmO9Syjhomhpgx9gorlXyUNv0SkhHrjDq2QpLnHUUeX_bfInAqMsDQCqcwZUUNZqvJ3FPlXpT3do0yE-OahAstVRvWOi-576mXKupjMKJI6bsxAGsWtHPI0"
+}
+
+data class SunatBillingResult(
+    val attempted: Boolean = false,
+    val sunatAccepted: Boolean = false,
+    val cdrDescription: String = "",
+    val hash: String = "",
+    val errorMessage: String = "",
+    val sentAtMillis: Long? = null
+)
+
+data class DocumentNotesMetadata(
+    val docKind: String = PosDocumentType.NOTA_VENTA.name,
+    val validityDays: Int? = null,
+    val convertedFromQuote: String? = null,
+    val dispatchGuide: DispatchGuideInfo? = null,
+    val deductStockOnDispatch: Boolean = true,
+    val sunatBilling: SunatBillingResult? = null,
+    val userNotes: String = ""
+)
+
+object SunatTaxCalculator {
+    fun round2(value: Double): Double = kotlin.math.round(value * 100.0) / 100.0
+
+    fun computeItemIgv(subtotal: Double, taxType: TaxAffectation): Double {
+        if (taxType != TaxAffectation.GRAVADO || subtotal <= 0.0) return 0.0
+        val base = round2(subtotal / 1.18)
+        return round2((subtotal - base).coerceAtLeast(0.0))
+    }
+
+    fun computeItemBase(subtotal: Double, taxType: TaxAffectation): Double {
+        if (taxType != TaxAffectation.GRAVADO) return round2(subtotal.coerceAtLeast(0.0))
+        val igv = computeItemIgv(subtotal, taxType)
+        return round2((subtotal - igv).coerceAtLeast(0.0))
+    }
+
+    fun breakdownFromCart(items: List<CartItem>): SunatTaxBreakdown {
+        var gravadaTotal = 0.0
+        var exonerada = 0.0
+        var inafecta = 0.0
+        items.forEach { item ->
+            when (item.taxType) {
+                TaxAffectation.GRAVADO -> gravadaTotal += item.subtotal
+                TaxAffectation.EXONERADO -> exonerada += item.subtotal
+                TaxAffectation.INAFECTO -> inafecta += item.subtotal
+            }
+        }
+        val opGravada = round2(gravadaTotal / 1.18)
+        val igv = round2((gravadaTotal - opGravada).coerceAtLeast(0.0))
+        val total = round2(gravadaTotal + exonerada + inafecta)
+        return SunatTaxBreakdown(
+            opGravada = opGravada,
+            opExonerada = round2(exonerada),
+            opInafecta = round2(inafecta),
+            igvAmount = igv,
+            totalAmount = total
+        )
+    }
+
+    fun breakdownFromSaleItems(items: List<SaleItemEntity>): SunatTaxBreakdown {
+        var gravadaTotal = 0.0
+        var exonerada = 0.0
+        var inafecta = 0.0
+        items.forEach { item ->
+            when (TaxAffectation.fromCode(item.taxType)) {
+                TaxAffectation.GRAVADO -> gravadaTotal += item.subtotal
+                TaxAffectation.EXONERADO -> exonerada += item.subtotal
+                TaxAffectation.INAFECTO -> inafecta += item.subtotal
+            }
+        }
+        val opGravada = round2(gravadaTotal / 1.18)
+        val igv = round2((gravadaTotal - opGravada).coerceAtLeast(0.0))
+        val total = round2(gravadaTotal + exonerada + inafecta)
+        return SunatTaxBreakdown(
+            opGravada = opGravada,
+            opExonerada = round2(exonerada),
+            opInafecta = round2(inafecta),
+            igvAmount = igv,
+            totalAmount = total
+        )
+    }
+}
+
+object DocumentNotesHelper {
+    fun encode(meta: DocumentNotesMetadata, breakdown: SunatTaxBreakdown): String {
+        return org.json.JSONObject().apply {
+            put("doc_kind", meta.docKind)
+            if (meta.validityDays != null) put("validity_days", meta.validityDays)
+            if (!meta.convertedFromQuote.isNullOrBlank()) put("converted_from_quote", meta.convertedFromQuote)
+            meta.dispatchGuide?.let { dg ->
+                put(
+                    "dispatch_guide",
+                    org.json.JSONObject().apply {
+                        put("motivo_traslado", dg.motivoTraslado)
+                        put("punto_partida", dg.puntoPartida)
+                        put("punto_llegada", dg.puntoLlegada)
+                        put("placa_vehiculo", dg.placaVehiculo)
+                        put("conductor_doc_licencia", dg.conductorDocLicencia)
+                        put("peso_bruto_kgm", dg.pesoBrutoTotalKgm)
+                    }
+                )
+            }
+            put("deduct_stock_on_dispatch", meta.deductStockOnDispatch)
+            put(
+                "sunat_totals",
+                org.json.JSONObject().apply {
+                    put("op_gravada", breakdown.opGravada)
+                    put("op_exonerada", breakdown.opExonerada)
+                    put("op_inafecta", breakdown.opInafecta)
+                    put("igv_18", breakdown.igvAmount)
+                    put("total", breakdown.totalAmount)
+                }
+            )
+            meta.sunatBilling?.let { sb ->
+                put("sunat_accepted", sb.sunatAccepted)
+                if (sb.cdrDescription.isNotBlank()) put("cdr_description", sb.cdrDescription)
+                if (sb.hash.isNotBlank()) put("hash", sb.hash)
+                if (sb.errorMessage.isNotBlank()) put("error_message", sb.errorMessage)
+                put(
+                    "sunat_billing",
+                    org.json.JSONObject().apply {
+                        put("attempted", sb.attempted)
+                        put("sunat_accepted", sb.sunatAccepted)
+                        put("cdr_description", sb.cdrDescription)
+                        put("hash", sb.hash)
+                        put("error_message", sb.errorMessage)
+                        if (sb.sentAtMillis != null) put("sent_at", sb.sentAtMillis)
+                    }
+                )
+            }
+            if (meta.userNotes.isNotBlank()) put("user_notes", meta.userNotes)
+        }.toString()
+    }
+
+    fun decode(notes: String, sale: SaleEntity): DocumentNotesMetadata {
+        val clean = notes.trim()
+        val inferredKind = PosDocumentType.fromSale(sale).name
+        if (!clean.startsWith("{")) {
+            return DocumentNotesMetadata(docKind = inferredKind, userNotes = clean)
+        }
+        return runCatching {
+            val obj = org.json.JSONObject(clean)
+            val dgObj = obj.optJSONObject("dispatch_guide")
+            val dispatch = dgObj?.let {
+                DispatchGuideInfo(
+                    motivoTraslado = it.optString("motivo_traslado", "Venta"),
+                    puntoPartida = it.optString("punto_partida"),
+                    puntoLlegada = it.optString("punto_llegada"),
+                    placaVehiculo = it.optString("placa_vehiculo"),
+                    conductorDocLicencia = it.optString("conductor_doc_licencia"),
+                    pesoBrutoTotalKgm = it.optString("peso_bruto_kgm")
+                )
+            }
+            val sbObj = obj.optJSONObject("sunat_billing")
+            val sunatBilling = if (sbObj != null) {
+                SunatBillingResult(
+                    attempted = sbObj.optBoolean("attempted", true),
+                    sunatAccepted = sbObj.optBoolean("sunat_accepted", false),
+                    cdrDescription = sbObj.optString("cdr_description"),
+                    hash = sbObj.optString("hash"),
+                    errorMessage = sbObj.optString("error_message"),
+                    sentAtMillis = if (sbObj.has("sent_at") && !sbObj.isNull("sent_at")) sbObj.optLong("sent_at") else null
+                )
+            } else if (obj.has("sunat_accepted") || obj.has("cdr_description") || obj.has("error_message") || obj.has("hash")) {
+                SunatBillingResult(
+                    attempted = true,
+                    sunatAccepted = obj.optBoolean("sunat_accepted", false),
+                    cdrDescription = obj.optString("cdr_description"),
+                    hash = obj.optString("hash"),
+                    errorMessage = obj.optString("error_message"),
+                    sentAtMillis = null
+                )
+            } else {
+                null
+            }
+            DocumentNotesMetadata(
+                docKind = obj.optString("doc_kind", inferredKind).ifBlank { inferredKind },
+                validityDays = if (obj.has("validity_days") && !obj.isNull("validity_days")) obj.optInt("validity_days") else null,
+                convertedFromQuote = obj.optString("converted_from_quote").takeIf { it.isNotBlank() && !it.equals("null", true) },
+                dispatchGuide = dispatch,
+                deductStockOnDispatch = obj.optBoolean("deduct_stock_on_dispatch", true),
+                sunatBilling = sunatBilling,
+                userNotes = obj.optString("user_notes")
+            )
+        }.getOrElse {
+            DocumentNotesMetadata(docKind = inferredKind, userNotes = clean)
+        }
+    }
 }
 
 enum class CustomerDocType(val label: String, val requiredLength: Int?) {
@@ -95,6 +371,7 @@ data class ProductWithDetails(
     val expiryStatus: ExpiryStatus
 ) {
     fun availableStockForVariant(variant: ProductVariantEntity): Double {
+        if (product.isService) return Double.POSITIVE_INFINITY
         val relevantBase = if (product.hasIndependentVariantStock) {
             batches.filter { it.variantId == variant.id }.sumOf { it.quantityRemaining }
         } else {
@@ -128,6 +405,8 @@ data class CartItem(
     val appliedUnitPrice: Double,
     val conversionFactor: Double,
     val isFreeSale: Boolean = false,
+    val isService: Boolean = false,
+    val taxType: TaxAffectation = TaxAffectation.GRAVADO,
     val availableVariants: List<ProductVariantEntity> = emptyList()
 ) {
     val isPriceEdited: Boolean
@@ -135,12 +414,27 @@ data class CartItem(
 
     val subtotal: Double
         get() = (quantity * appliedUnitPrice).coerceAtLeast(0.0)
+
+    val igvAmount: Double
+        get() = SunatTaxCalculator.computeItemIgv(subtotal, taxType)
+
+    val baseImponible: Double
+        get() = SunatTaxCalculator.computeItemBase(subtotal, taxType)
 }
 
 data class SaleWithItems(
     val sale: SaleEntity,
     val items: List<SaleItemEntity>
-)
+) {
+    val documentType: PosDocumentType
+        get() = PosDocumentType.fromSale(sale)
+
+    val notesMetadata: DocumentNotesMetadata
+        get() = DocumentNotesHelper.decode(sale.notes, sale)
+
+    val taxBreakdown: SunatTaxBreakdown
+        get() = SunatTaxCalculator.breakdownFromSaleItems(items)
+}
 
 data class StockAlertSummary(
     val outOfStockCount: Int = 0,
@@ -202,6 +496,16 @@ fun formatEpochDay(epochDay: Long?): String {
     val m = cal.get(java.util.Calendar.MONTH) + 1
     val y = cal.get(java.util.Calendar.YEAR)
     return String.format(Locale.US, "%02d/%02d/%04d", d, m, y)
+}
+
+fun formatEpochDayIso(epochDay: Long?): String {
+    if (epochDay == null) return ""
+    val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC"))
+    cal.timeInMillis = epochDay * 86_400_000L
+    val d = cal.get(java.util.Calendar.DAY_OF_MONTH)
+    val m = cal.get(java.util.Calendar.MONTH) + 1
+    val y = cal.get(java.util.Calendar.YEAR)
+    return String.format(Locale.US, "%04d-%02d-%02d", y, m, d)
 }
 
 fun parseDateToEpochDay(ddMmYyyy: String): Long? {

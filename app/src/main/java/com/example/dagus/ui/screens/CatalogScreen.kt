@@ -28,10 +28,15 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Category
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.TableChart
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -40,6 +45,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -49,6 +55,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -58,21 +65,31 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import com.example.dagus.data.local.ProductEntity
 import com.example.dagus.data.local.ProductVariantEntity
 import com.example.dagus.data.model.CategoryWithSubs
 import com.example.dagus.data.model.PosDashboardSnapshot
 import com.example.dagus.data.model.ProductWithDetails
 import com.example.dagus.data.model.SunatUnits
+import com.example.dagus.data.model.TaxAffectation
 import com.example.dagus.data.model.formatMoney
 import com.example.dagus.data.model.formatQty
 import com.example.dagus.data.model.parseDateToEpochDay
+import com.example.dagus.data.service.CatalogExcelService
+import com.example.dagus.data.service.ExcelExportOutcome
+import com.example.dagus.data.service.ExcelImportSummary
+import com.example.dagus.ui.components.BarcodeScannerDialog
 import com.example.dagus.ui.components.DagusGradientHeader
 import com.example.dagus.ui.components.ProductThumbnail
 import com.example.dagus.ui.components.StockStatusPill
@@ -83,6 +100,8 @@ import com.example.ui.theme.AmberOnContainer
 import com.example.ui.theme.DagusNavy
 import com.example.ui.theme.DagusSky
 import com.example.ui.theme.DagusSkySoft
+import com.example.ui.theme.EmeraldContainer
+import com.example.ui.theme.EmeraldOnContainer
 import com.example.ui.theme.EmeraldPrimary
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.RedCritical
@@ -96,10 +115,44 @@ fun CatalogScreen(
     viewModel: DagusViewModel,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val pendingNewBarcode by viewModel.pendingNewProductBarcode.collectAsStateWithLifecycle()
+
     var search by remember { mutableStateOf("") }
     var editingProduct by remember { mutableStateOf<ProductWithDetails?>(null) }
     var showCreateProduct by remember { mutableStateOf(false) }
+    var prefilledBarcode by remember { mutableStateOf("") }
     var showCategoryManager by remember { mutableStateOf(false) }
+    var showSearchScanner by remember { mutableStateOf(false) }
+    var excelMenuExpanded by remember { mutableStateOf(false) }
+    var isExcelBusy by remember { mutableStateOf(false) }
+    var exportOutcome by remember { mutableStateOf<ExcelExportOutcome?>(null) }
+    var importSummary by remember { mutableStateOf<ExcelImportSummary?>(null) }
+
+    LaunchedEffect(pendingNewBarcode) {
+        val code = viewModel.consumePendingNewProductBarcode()
+        if (!code.isNullOrBlank()) {
+            editingProduct = null
+            prefilledBarcode = code
+            showCreateProduct = true
+        }
+    }
+
+    val excelPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            isExcelBusy = true
+            viewModel.importCatalogExcel(uri) { result ->
+                isExcelBusy = false
+                result.onSuccess { summary ->
+                    importSummary = summary
+                }.onFailure { err ->
+                    viewModel.showToast(err.message ?: "Error al importar archivo Excel (.xlsx)")
+                }
+            }
+        }
+    }
 
     val filtered = remember(snapshot.products, search) {
         val q = search.trim().lowercase()
@@ -107,7 +160,8 @@ fun CatalogScreen(
             q.isEmpty() ||
                 it.product.name.lowercase().contains(q) ||
                 it.categoryName.lowercase().contains(q) ||
-                (it.product.barcode?.lowercase()?.contains(q) == true)
+                (it.product.barcode?.lowercase()?.contains(q) == true) ||
+                it.variants.any { v -> v.barcode?.lowercase()?.contains(q) == true }
         }
     }
 
@@ -120,7 +174,75 @@ fun CatalogScreen(
             onLogout = onLogout,
             trailingContent = if (authState.isAdmin) {
                 {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = Color.White.copy(alpha = 0.2f),
+                                modifier = Modifier
+                                    .clickable { excelMenuExpanded = true }
+                                    .testTag("catalog_excel_menu_button")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 8.dp)
+                                ) {
+                                    Icon(Icons.Rounded.TableChart, "Opciones Excel", tint = Color.White, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Excel", style = MaterialTheme.typography.labelMedium, color = Color.White)
+                                }
+                            }
+                            DropdownMenu(
+                                expanded = excelMenuExpanded,
+                                onDismissRequest = { excelMenuExpanded = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Descargar Plantilla Excel") },
+                                    leadingIcon = { Icon(Icons.Rounded.Download, contentDescription = null, tint = DagusNavy) },
+                                    onClick = {
+                                        excelMenuExpanded = false
+                                        isExcelBusy = true
+                                        viewModel.downloadExcelTemplate { res ->
+                                            isExcelBusy = false
+                                            res.onSuccess { exportOutcome = it }
+                                                .onFailure { viewModel.showToast("Error al crear plantilla: ${it.localizedMessage}") }
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("excel_download_template_item")
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Exportar Catálogo (.xlsx)") },
+                                    leadingIcon = { Icon(Icons.Rounded.Share, contentDescription = null, tint = EmeraldPrimary) },
+                                    onClick = {
+                                        excelMenuExpanded = false
+                                        isExcelBusy = true
+                                        viewModel.exportCatalogExcel { res ->
+                                            isExcelBusy = false
+                                            res.onSuccess { exportOutcome = it }
+                                                .onFailure { viewModel.showToast("Error al exportar catálogo: ${it.localizedMessage}") }
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("excel_export_catalog_item")
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Importar Excel (.xlsx)") },
+                                    leadingIcon = { Icon(Icons.Rounded.FileUpload, contentDescription = null, tint = DagusSky) },
+                                    onClick = {
+                                        excelMenuExpanded = false
+                                        excelPickerLauncher.launch(
+                                            arrayOf(
+                                                CatalogExcelService.MIME_TYPE_XLSX,
+                                                "application/vnd.ms-excel",
+                                                "application/octet-stream",
+                                                "*/*"
+                                            )
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("excel_import_catalog_item")
+                                )
+                            }
+                        }
+
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = Color.White.copy(alpha = 0.2f),
@@ -130,7 +252,7 @@ fun CatalogScreen(
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 8.dp)
                             ) {
                                 Icon(Icons.Rounded.Category, "Categorías", tint = Color.White, modifier = Modifier.size(18.dp))
                             }
@@ -139,15 +261,19 @@ fun CatalogScreen(
                             shape = RoundedCornerShape(10.dp),
                             color = EmeraldPrimary,
                             modifier = Modifier
-                                .clickable { showCreateProduct = true }
+                                .clickable {
+                                    editingProduct = null
+                                    prefilledBarcode = ""
+                                    showCreateProduct = true
+                                }
                                 .testTag("add_product_button")
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp)
                             ) {
                                 Icon(Icons.Rounded.Add, null, tint = Color.White, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(4.dp))
+                                Spacer(Modifier.width(3.dp))
                                 Text("Nuevo", style = MaterialTheme.typography.labelLarge, color = Color.White)
                             }
                         }
@@ -155,6 +281,13 @@ fun CatalogScreen(
                 }
             } else null
         )
+
+        if (isExcelBusy) {
+            LinearProgressIndicator(
+                modifier = Modifier.fillMaxWidth(),
+                color = DagusSky
+            )
+        }
 
         if (!authState.isAdmin) {
             Surface(
@@ -178,6 +311,21 @@ fun CatalogScreen(
             onValueChange = { search = it },
             placeholder = { Text("Buscar por nombre, categoría o código...") },
             leadingIcon = { Icon(Icons.Rounded.Search, null, tint = DagusNavy) },
+            trailingIcon = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (search.isNotEmpty()) {
+                        IconButton(onClick = { search = "" }) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Limpiar búsqueda")
+                        }
+                    }
+                    IconButton(
+                        onClick = { showSearchScanner = true },
+                        modifier = Modifier.testTag("catalog_search_scan_button")
+                    ) {
+                        Icon(Icons.Rounded.QrCodeScanner, contentDescription = "Escanear código para buscar", tint = DagusNavy)
+                    }
+                }
+            },
             singleLine = true,
             shape = RoundedCornerShape(14.dp),
             colors = OutlinedTextFieldDefaults.colors(
@@ -207,15 +355,29 @@ fun CatalogScreen(
         }
     }
 
+    if (showSearchScanner) {
+        BarcodeScannerDialog(
+            title = "Buscar Producto por Código",
+            allowContinuousMode = false,
+            onBarcodeDetected = { code, _ ->
+                search = code
+                showSearchScanner = false
+            },
+            onDismiss = { showSearchScanner = false }
+        )
+    }
+
     if (showCreateProduct || editingProduct != null) {
         ProductEditorDialog(
             existing = editingProduct,
+            initialBarcode = if (editingProduct == null) prefilledBarcode else "",
             categories = snapshot.categories,
             currency = snapshot.settings.currencySymbol,
             viewModel = viewModel,
             onDismiss = {
                 showCreateProduct = false
                 editingProduct = null
+                prefilledBarcode = ""
             }
         )
     }
@@ -228,6 +390,84 @@ fun CatalogScreen(
             onAddSubcategory = { catId, name -> viewModel.saveSubcategory(catId, name) },
             onDeleteSubcategory = { viewModel.deleteSubcategory(it) },
             onDismiss = { showCategoryManager = false }
+        )
+    }
+
+    exportOutcome?.let { outcome ->
+        AlertDialog(
+            onDismissRequest = { exportOutcome = null },
+            title = { Text("Archivo Excel (.xlsx) Listo", color = DagusNavy, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Archivo generado: ${outcome.fileName}", fontWeight = FontWeight.SemiBold)
+                    Text("Ubicación: ${outcome.savedLocationLabel}", style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        text = "${outcome.rowCount} fila(s) exportadas con columnas compatibles con DAGUS POS Web.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        runCatching {
+                            context.startActivity(CatalogExcelService.buildShareIntent(outcome.shareUri, outcome.fileName))
+                        }.onFailure {
+                            viewModel.showToast("No se pudo abrir el selector para compartir.")
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = EmeraldPrimary),
+                    modifier = Modifier.testTag("excel_share_button")
+                ) {
+                    Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Compartir (WhatsApp / Archivos)")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { exportOutcome = null }) {
+                    Text("Cerrar")
+                }
+            }
+        )
+    }
+
+    importSummary?.let { summary ->
+        AlertDialog(
+            onDismissRequest = { importSummary = null },
+            title = { Text("Importación Excel Completada", color = DagusNavy, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("• Productos nuevos creados: ${summary.createdProducts}")
+                    Text("• Productos actualizados: ${summary.updatedProducts}")
+                    Text("• Categorías nuevas creadas: ${summary.createdCategories}")
+                    Text("• Subcategorías nuevas creadas: ${summary.createdSubcategories}")
+                    Text("• Lotes de stock inicial creados: ${summary.createdStockBatches}")
+                    if (summary.skippedRows > 0) {
+                        Text("• Filas omitidas (sin nombre ni código): ${summary.skippedRows}")
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = if (summary.syncedToCloud) {
+                            "Sincronizado con Supabase en la nube."
+                        } else {
+                            "Guardado localmente (se sincronizará con Supabase al conectar)."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (summary.syncedToCloud) EmeraldPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { importSummary = null },
+                    colors = ButtonDefaults.buttonColors(containerColor = DagusNavy)
+                ) {
+                    Text("Entendido")
+                }
+            }
         )
     }
 }
@@ -270,15 +510,39 @@ private fun CatalogProductRow(
                     )
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier.padding(top = 2.dp)
                     ) {
-                        StockStatusPill(
-                            status = item.stockStatus,
-                            label = "Stock: ${formatQty(item.totalBaseStock)} ${baseUnit.shortLabel}"
-                        )
+                        if (item.product.isService) {
+                            Surface(shape = RoundedCornerShape(8.dp), color = DagusNavy) {
+                                Text(
+                                    text = "SERVICIO",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = Color.White,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                )
+                            }
+                        } else {
+                            StockStatusPill(
+                                status = item.stockStatus,
+                                label = "Stock: ${formatQty(item.totalBaseStock)} ${baseUnit.shortLabel}"
+                            )
+                        }
+                        val prodTax = TaxAffectation.fromCode(item.product.taxType)
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = if (prodTax == TaxAffectation.GRAVADO) EmeraldContainer else AmberContainer
+                        ) {
+                            Text(
+                                text = prodTax.shortLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (prodTax == TaxAffectation.GRAVADO) EmeraldOnContainer else AmberOnContainer,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
                         Text(
-                            text = "Base: ${baseUnit.code}",
+                            text = baseUnit.code,
                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono),
                             color = DagusSky
                         )
@@ -345,6 +609,7 @@ private data class VariantDraft(
 @Composable
 private fun ProductEditorDialog(
     existing: ProductWithDetails?,
+    initialBarcode: String = "",
     categories: List<CategoryWithSubs>,
     currency: String,
     viewModel: DagusViewModel,
@@ -352,8 +617,11 @@ private fun ProductEditorDialog(
 ) {
     val scope = rememberCoroutineScope()
 
+    var isService by remember { mutableStateOf(existing?.product?.isService ?: false) }
+    var taxType by remember { mutableStateOf(TaxAffectation.fromCode(existing?.product?.taxType)) }
     var name by remember { mutableStateOf(existing?.product?.name.orEmpty()) }
-    var barcode by remember { mutableStateOf(existing?.product?.barcode.orEmpty()) }
+    var barcode by remember { mutableStateOf(existing?.product?.barcode ?: initialBarcode) }
+    var scannerTarget by remember { mutableStateOf<String?>(null) }
     var selectedCategoryId by remember {
         mutableStateOf(existing?.product?.categoryId ?: categories.firstOrNull()?.category?.id ?: 0L)
     }
@@ -443,7 +711,12 @@ private fun ProductEditorDialog(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = if (existing == null) "Nuevo Producto" else "Editar Producto",
+                        text = when {
+                            existing == null && isService -> "Nuevo Servicio"
+                            existing == null -> "Nuevo Producto"
+                            isService -> "Editar Servicio"
+                            else -> "Editar Producto"
+                        },
                         style = MaterialTheme.typography.titleLarge,
                         color = DagusNavy
                     )
@@ -510,6 +783,18 @@ private fun ProductEditorDialog(
                         value = barcode,
                         onValueChange = { barcode = it },
                         label = { Text("Código de barras principal (opcional)") },
+                        trailingIcon = {
+                            IconButton(
+                                onClick = { scannerTarget = "MAIN" },
+                                modifier = Modifier.testTag("product_barcode_scan_button")
+                            ) {
+                                Icon(
+                                    Icons.Rounded.QrCodeScanner,
+                                    contentDescription = "Escanear código de barras principal",
+                                    tint = DagusNavy
+                                )
+                            }
+                        },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -565,6 +850,59 @@ private fun ProductEditorDialog(
                         }
                     }
 
+                    // Tipo de ítem: Producto con Stock vs Servicio (sin inventario)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("Tipo de Ítem", style = MaterialTheme.typography.titleSmall, color = DagusNavy)
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            SegmentedButton(
+                                selected = !isService,
+                                onClick = {
+                                    isService = false
+                                    if (baseUnitCode == "ZZ") baseUnitCode = "NIU"
+                                    if (minStockText == "0") minStockText = "10"
+                                },
+                                shape = SegmentedButtonDefaults.itemShape(0, 2),
+                                modifier = Modifier.testTag("product_type_stock")
+                            ) {
+                                Text("Producto con Stock", maxLines = 1)
+                            }
+                            SegmentedButton(
+                                selected = isService,
+                                onClick = {
+                                    isService = true
+                                    baseUnitCode = "ZZ"
+                                    tracksExpiry = false
+                                    independentVariantStock = false
+                                    minStockText = "0"
+                                    if (existing == null && variantDrafts.size == 1 && variantDrafts[0].unitCode == "NIU") {
+                                        variantDrafts[0] = variantDrafts[0].copy(name = "Servicio", unitCode = "ZZ")
+                                    }
+                                },
+                                shape = SegmentedButtonDefaults.itemShape(1, 2),
+                                modifier = Modifier.testTag("product_type_service")
+                            ) {
+                                Text("Servicio (sin stock)", maxLines = 1)
+                            }
+                        }
+                    }
+
+                    // Afectación IGV (SUNAT)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("Afectación IGV (SUNAT)", style = MaterialTheme.typography.titleSmall, color = DagusNavy)
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            TaxAffectation.entries.forEachIndexed { idx, aff ->
+                                SegmentedButton(
+                                    selected = taxType == aff,
+                                    onClick = { taxType = aff },
+                                    shape = SegmentedButtonDefaults.itemShape(idx, TaxAffectation.entries.size),
+                                    modifier = Modifier.testTag("tax_type_${aff.name}")
+                                ) {
+                                    Text(aff.shortLabel, maxLines = 1, style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                    }
+
                     // Base Unit SUNAT + Cost + Min Alert
                     Box {
                         val u = SunatUnits.byCode(baseUnitCode)
@@ -572,7 +910,7 @@ private fun ProductEditorDialog(
                             onClick = { baseUnitMenuExpanded = true },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("Unidad Base Inventario: ${u.name} (${u.code})")
+                            Text("Unidad Base: ${u.name} (${u.code})")
                         }
                         DropdownMenu(expanded = baseUnitMenuExpanded, onDismissRequest = { baseUnitMenuExpanded = false }) {
                             SunatUnits.all.forEach { unit ->
@@ -591,43 +929,47 @@ private fun ProductEditorDialog(
                         OutlinedTextField(
                             value = costPriceText,
                             onValueChange = { costPriceText = it },
-                            label = { Text("Costo compra ($currency)") },
+                            label = { Text(if (isService) "Costo referencial ($currency)" else "Costo compra ($currency)") },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                             modifier = Modifier.weight(1f)
                         )
-                        OutlinedTextField(
-                            value = minStockText,
-                            onValueChange = { minStockText = it },
-                            label = { Text("Stock mín. alerta") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                            modifier = Modifier.weight(1f)
-                        )
+                        if (!isService) {
+                            OutlinedTextField(
+                                value = minStockText,
+                                onValueChange = { minStockText = it },
+                                label = { Text("Stock mín. alerta") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Controla fecha de vencimiento", style = MaterialTheme.typography.titleSmall)
-                            Text("Para productos perecibles (abarrotes, lácteos)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (!isService) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Controla fecha de vencimiento", style = MaterialTheme.typography.titleSmall)
+                                Text("Para productos perecibles (abarrotes, lácteos)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Switch(checked = tracksExpiry, onCheckedChange = { tracksExpiry = it })
                         }
-                        Switch(checked = tracksExpiry, onCheckedChange = { tracksExpiry = it })
-                    }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Stock independiente por variante", style = MaterialTheme.typography.titleSmall)
-                            Text("Ej. Codo Simple vs Con Rosca vs Mixto", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Stock independiente por variante", style = MaterialTheme.typography.titleSmall)
+                                Text("Ej. Codo Simple vs Con Rosca vs Mixto", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Switch(checked = independentVariantStock, onCheckedChange = { independentVariantStock = it })
                         }
-                        Switch(checked = independentVariantStock, onCheckedChange = { independentVariantStock = it })
                     }
 
                     HorizontalDivider()
@@ -727,6 +1069,18 @@ private fun ProductEditorDialog(
                                     value = draft.barcode,
                                     onValueChange = { variantDrafts[idx] = draft.copy(barcode = it) },
                                     label = { Text("Código barras variante (opcional)") },
+                                    trailingIcon = {
+                                        IconButton(
+                                            onClick = { scannerTarget = "VARIANT_$idx" },
+                                            modifier = Modifier.testTag("variant_barcode_scan_button_$idx")
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.QrCodeScanner,
+                                                contentDescription = "Escanear código de variante",
+                                                tint = DagusNavy
+                                            )
+                                        }
+                                    },
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth()
                                 )
@@ -734,8 +1088,8 @@ private fun ProductEditorDialog(
                         }
                     }
 
-                    // Optional initial stock for new products
-                    if (existing == null) {
+                    // Optional initial stock for new physical products (hidden for services)
+                    if (existing == null && !isService) {
                         HorizontalDivider()
                         Text("Stock Inicial (Opcional)", style = MaterialTheme.typography.titleSmall, color = DagusNavy)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -802,18 +1156,20 @@ private fun ProductEditorDialog(
                                     subcategoryId = selectedSubcategoryId,
                                     baseUnitCode = baseUnitCode,
                                     costPrice = costPriceText.replace(",", ".").toDoubleOrNull() ?: 0.0,
-                                    minStockAlert = minStockText.replace(",", ".").toDoubleOrNull() ?: 10.0,
+                                    minStockAlert = if (isService) 0.0 else minStockText.replace(",", ".").toDoubleOrNull() ?: 10.0,
                                     imageUri = imageUri,
                                     drawableKey = drawableKey,
-                                    tracksExpiry = tracksExpiry,
-                                    hasIndependentVariantStock = independentVariantStock
+                                    tracksExpiry = if (isService) false else tracksExpiry,
+                                    hasIndependentVariantStock = if (isService) false else independentVariantStock,
+                                    isService = isService,
+                                    taxType = taxType.name
                                 )
                                 viewModel.saveProduct(
                                     product = entity,
                                     variants = validVariants,
-                                    initialStockQty = initialStockText.replace(",", ".").toDoubleOrNull(),
+                                    initialStockQty = if (isService) null else initialStockText.replace(",", ".").toDoubleOrNull(),
                                     initialBatchNumber = initialBatchText,
-                                    initialExpiryEpochDay = parseDateToEpochDay(initialExpiryText)
+                                    initialExpiryEpochDay = if (isService) null else parseDateToEpochDay(initialExpiryText)
                                 )
                                 onDismiss()
                             } else {
@@ -828,6 +1184,25 @@ private fun ProductEditorDialog(
                 }
             }
         }
+    }
+
+    scannerTarget?.let { target ->
+        BarcodeScannerDialog(
+            title = if (target == "MAIN") "Escanear Código del Producto" else "Escanear Código de Variante",
+            allowContinuousMode = false,
+            onBarcodeDetected = { code, _ ->
+                if (target == "MAIN") {
+                    barcode = code
+                } else if (target.startsWith("VARIANT_")) {
+                    val idx = target.removePrefix("VARIANT_").toIntOrNull()
+                    if (idx != null && idx in variantDrafts.indices) {
+                        variantDrafts[idx] = variantDrafts[idx].copy(barcode = code)
+                    }
+                }
+                scannerTarget = null
+            },
+            onDismiss = { scannerTarget = null }
+        )
     }
 }
 

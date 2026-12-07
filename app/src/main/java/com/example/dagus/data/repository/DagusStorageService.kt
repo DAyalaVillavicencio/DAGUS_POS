@@ -16,16 +16,27 @@ import com.example.dagus.data.local.SubcategoryEntity
 import com.example.dagus.data.model.CartItem
 import com.example.dagus.data.model.CategoryWithSubs
 import com.example.dagus.data.model.CustomerDocType
+import com.example.dagus.data.model.DispatchGuideInfo
+import com.example.dagus.data.model.DocumentNotesHelper
+import com.example.dagus.data.model.DocumentNotesMetadata
 import com.example.dagus.data.model.ExpiryStatus
 import com.example.dagus.data.model.PaymentMethod
 import com.example.dagus.data.model.PosDashboardSnapshot
+import com.example.dagus.data.model.PosDocumentType
 import com.example.dagus.data.model.ProductWithDetails
 import com.example.dagus.data.model.SaleWithItems
 import com.example.dagus.data.model.StockAlertSummary
 import com.example.dagus.data.model.StockStatus
+import com.example.dagus.data.model.SunatBillingResult
+import com.example.dagus.data.model.SunatTaxCalculator
+import com.example.dagus.data.model.TaxAffectation
 import com.example.dagus.data.model.UserRole
 import com.example.dagus.data.model.computeExpiryStatus
 import com.example.dagus.data.model.epochDayToday
+import com.example.dagus.data.model.parseDateToEpochDay
+import com.example.dagus.data.service.ApisPeruBillingService
+import com.example.dagus.data.service.ExcelImportSummary
+import com.example.dagus.data.service.ExcelProductRow
 import com.example.dagus.data.service.FullCloudSyncResult
 import com.example.dagus.data.service.PasswordSecurity
 import com.example.dagus.data.service.SupabaseCloudService
@@ -98,6 +109,8 @@ interface DagusStorageService {
         initialExpiryEpochDay: Long? = null
     ): Long
 
+    suspend fun importCatalogFromExcelRows(rows: List<ExcelProductRow>): ExcelImportSummary
+
     suspend fun deleteProduct(productId: Long)
 
     suspend fun registerStockEntry(
@@ -114,6 +127,7 @@ interface DagusStorageService {
 
     suspend fun completeSale(
         cartItems: List<CartItem>,
+        documentType: PosDocumentType = PosDocumentType.NOTA_VENTA,
         customerDocType: CustomerDocType,
         customerDocNumber: String,
         customerName: String,
@@ -122,16 +136,25 @@ interface DagusStorageService {
         paymentMethod: PaymentMethod,
         amountReceived: Double,
         attendedBy: String,
+        validityDays: Int? = null,
+        dispatchGuide: DispatchGuideInfo? = null,
+        deductStockOnDispatch: Boolean = true,
+        convertedFromQuote: String? = null,
         notes: String = ""
     ): SaleWithItems
 
     suspend fun saveSettings(settings: StoreSettingsEntity)
+    suspend fun saveAndUploadStoreLogo(localPngPath: String): Result<String>
+    suspend fun removeStoreLogo(): Boolean
+    suspend fun sendSaleToSunat(saleWithItems: SaleWithItems): SaleWithItems
+    suspend fun updateSaleSunatResult(saleId: Long, sunatResult: SunatBillingResult): SaleWithItems?
 }
 
 class RoomDagusStorageService(
     private val dao: DagusDao,
     private val supabaseUsersSync: SupabaseUsersSyncService = SupabaseUsersSyncService(),
-    private val cloudSync: SupabaseCloudService = SupabaseCloudService()
+    private val cloudSync: SupabaseCloudService = SupabaseCloudService(),
+    private val apisPeruBilling: ApisPeruBillingService = ApisPeruBillingService()
 ) : DagusStorageService {
 
     override fun observePendingSyncCount(): Flow<Int> = dao.observePendingSyncCount()
@@ -220,6 +243,7 @@ class RoomDagusStorageService(
                 val pBatches = batchesByProduct[product.id].orEmpty()
                 val totalStock = pBatches.sumOf { it.quantityRemaining }
                 val stockStatus = when {
+                    product.isService -> StockStatus.OPTIMAL
                     totalStock <= 0.0001 -> StockStatus.OUT_OF_STOCK
                     totalStock <= product.minStockAlert -> StockStatus.LOW
                     else -> StockStatus.OPTIMAL
@@ -227,8 +251,8 @@ class RoomDagusStorageService(
                 val activeDatedBatches = pBatches.filter {
                     it.quantityRemaining > 0.0001 && it.expiryDateEpochDay != null
                 }
-                val earliestExpiry = activeDatedBatches.minOfOrNull { it.expiryDateEpochDay!! }
-                val expiryStatus = computeExpiryStatus(earliestExpiry, today)
+                val earliestExpiry = if (product.isService) null else activeDatedBatches.minOfOrNull { it.expiryDateEpochDay!! }
+                val expiryStatus = if (product.isService) ExpiryStatus.NONE else computeExpiryStatus(earliestExpiry, today)
 
                 ProductWithDetails(
                     product = product,
@@ -243,7 +267,8 @@ class RoomDagusStorageService(
                 )
             }
 
-            val activeBatches = batches.filter { it.quantityRemaining > 0.0001 }
+            val serviceProductIds = products.filter { it.isService }.map { it.id }.toSet()
+            val activeBatches = batches.filter { it.quantityRemaining > 0.0001 && it.productId !in serviceProductIds }
             val expiringSoonCount = activeBatches.count {
                 computeExpiryStatus(it.expiryDateEpochDay, today) == ExpiryStatus.EXPIRING_SOON
             }
@@ -251,8 +276,8 @@ class RoomDagusStorageService(
                 computeExpiryStatus(it.expiryDateEpochDay, today) == ExpiryStatus.EXPIRED
             }
             val alerts = StockAlertSummary(
-                outOfStockCount = detailedProducts.count { it.stockStatus == StockStatus.OUT_OF_STOCK },
-                lowStockCount = detailedProducts.count { it.stockStatus == StockStatus.LOW },
+                outOfStockCount = detailedProducts.count { !it.product.isService && it.stockStatus == StockStatus.OUT_OF_STOCK },
+                lowStockCount = detailedProducts.count { !it.product.isService && it.stockStatus == StockStatus.LOW },
                 expiringSoonCount = expiringSoonCount,
                 expiredCount = expiredCount
             )
@@ -659,6 +684,202 @@ class RoomDagusStorageService(
         return productId
     }
 
+    override suspend fun importCatalogFromExcelRows(rows: List<ExcelProductRow>): ExcelImportSummary {
+        var createdProducts = 0
+        var updatedProducts = 0
+        var createdCategories = 0
+        var createdSubcategories = 0
+        var createdStockBatches = 0
+        var skippedRows = 0
+
+        val categories = dao.getAllCategories().toMutableList()
+        val subcategories = dao.getAllSubcategories().toMutableList()
+        val existingProducts = dao.getAllProducts().toMutableList()
+        val existingVariants = dao.getAllVariants().toMutableList()
+
+        for ((idx, row) in rows.withIndex()) {
+            val cleanName = row.name.trim()
+            val cleanBarcode = row.barcode.trim().takeIf { it.isNotEmpty() }
+            if (cleanName.isEmpty()) {
+                skippedRows++
+                continue
+            }
+
+            // 1. Find or create Category
+            val catName = row.categoryName.trim().ifBlank { "General" }
+            var category = categories.firstOrNull { it.name.equals(catName, ignoreCase = true) }
+            if (category == null) {
+                val newCat = CategoryEntity(name = catName, iconKey = "store")
+                val newCatId = dao.insertCategory(newCat)
+                category = newCat.copy(id = newCatId)
+                categories.add(category)
+                createdCategories++
+                pushOrQueueUpsert(
+                    table = SupabaseCloudService.TABLE_CATEGORIES,
+                    conflictColumn = "id",
+                    recordKey = category.id.toString(),
+                    payloadJson = cloudSync.categoryToJson(category).toString()
+                )
+            }
+
+            // 2. Find or create Subcategory (if provided)
+            val subName = row.subcategoryName.trim()
+            var subcategoryId: Long? = null
+            if (subName.isNotEmpty()) {
+                var sub = subcategories.firstOrNull {
+                    it.categoryId == category.id && it.name.equals(subName, ignoreCase = true)
+                }
+                if (sub == null) {
+                    val newSub = SubcategoryEntity(categoryId = category.id, name = subName)
+                    val newSubId = dao.insertSubcategory(newSub)
+                    sub = newSub.copy(id = newSubId)
+                    subcategories.add(sub)
+                    createdSubcategories++
+                    pushOrQueueUpsert(
+                        table = SupabaseCloudService.TABLE_SUBCATEGORIES,
+                        conflictColumn = "id",
+                        recordKey = sub.id.toString(),
+                        payloadJson = cloudSync.subcategoryToJson(sub).toString()
+                    )
+                }
+                subcategoryId = sub.id
+            }
+
+            // 3. Match existing product by barcode (product or variant) or by name
+            val matchedByBarcode = if (cleanBarcode != null) {
+                existingProducts.firstOrNull { it.barcode?.equals(cleanBarcode, ignoreCase = true) == true }
+                    ?: existingVariants.firstOrNull { it.barcode?.equals(cleanBarcode, ignoreCase = true) == true }
+                        ?.let { v -> existingProducts.firstOrNull { it.id == v.productId } }
+            } else null
+
+            val existing = matchedByBarcode
+                ?: existingProducts.firstOrNull { it.name.equals(cleanName, ignoreCase = true) }
+
+            val rowIsService = row.baseUnitCode.equals("ZZ", ignoreCase = true)
+            val rowTaxType = TaxAffectation.fromCode(row.taxType).name
+            val expiryEpochDay = if (rowIsService) null else parseDateToEpochDay(row.expiryDateIso)
+            val tracksExpiry = !rowIsService && (expiryEpochDay != null || (existing?.tracksExpiry == true))
+
+            val savedProductId: Long
+            if (existing != null) {
+                val updatedProduct = existing.copy(
+                    name = cleanName,
+                    barcode = cleanBarcode ?: existing.barcode,
+                    categoryId = category.id,
+                    subcategoryId = subcategoryId ?: existing.subcategoryId,
+                    baseUnitCode = row.baseUnitCode,
+                    costPrice = if (row.costPrice > 0.0) row.costPrice else existing.costPrice,
+                    minStockAlert = if (rowIsService) 0.0 else if (row.minStockAlert > 0.0) row.minStockAlert else existing.minStockAlert,
+                    tracksExpiry = tracksExpiry,
+                    isService = existing.isService || rowIsService,
+                    taxType = rowTaxType
+                )
+                val prodVariants = dao.getVariantsForProduct(existing.id).toMutableList()
+                val updatedVariants = if (prodVariants.isEmpty()) {
+                    listOf(
+                        ProductVariantEntity(
+                            productId = existing.id,
+                            name = com.example.dagus.data.model.SunatUnits.byCode(row.baseUnitCode).name,
+                            unitCode = row.baseUnitCode,
+                            conversionFactor = 1.0,
+                            salePrice = row.salePrice,
+                            barcode = cleanBarcode,
+                            isDefault = true
+                        )
+                    )
+                } else {
+                    val primaryIdx = prodVariants.indexOfFirst { it.isDefault }.takeIf { it >= 0 } ?: 0
+                    prodVariants.mapIndexed { vIdx, v ->
+                        if (vIdx == primaryIdx) {
+                            v.copy(
+                                salePrice = if (row.salePrice > 0.0) row.salePrice else v.salePrice,
+                                unitCode = if (prodVariants.size == 1) row.baseUnitCode else v.unitCode,
+                                barcode = cleanBarcode ?: v.barcode
+                            )
+                        } else v
+                    }
+                }
+                savedProductId = dao.saveProductWithVariants(updatedProduct, updatedVariants)
+                val idxInCache = existingProducts.indexOfFirst { it.id == existing.id }
+                if (idxInCache >= 0) existingProducts[idxInCache] = updatedProduct
+                updatedProducts++
+            } else {
+                val newProduct = ProductEntity(
+                    name = cleanName,
+                    barcode = cleanBarcode,
+                    categoryId = category.id,
+                    subcategoryId = subcategoryId,
+                    baseUnitCode = row.baseUnitCode,
+                    costPrice = row.costPrice,
+                    minStockAlert = if (rowIsService) 0.0 else row.minStockAlert,
+                    tracksExpiry = tracksExpiry,
+                    isService = rowIsService,
+                    taxType = rowTaxType
+                )
+                val defaultVariant = ProductVariantEntity(
+                    productId = 0L,
+                    name = com.example.dagus.data.model.SunatUnits.byCode(row.baseUnitCode).name,
+                    unitCode = row.baseUnitCode,
+                    conversionFactor = 1.0,
+                    salePrice = row.salePrice,
+                    barcode = cleanBarcode,
+                    isDefault = true
+                )
+                savedProductId = dao.saveProductWithVariants(newProduct, listOf(defaultVariant))
+                dao.getProductById(savedProductId)?.let { existingProducts.add(it) }
+                existingVariants.addAll(dao.getVariantsForProduct(savedProductId))
+                createdProducts++
+            }
+
+            // Push/queue product to Supabase
+            val savedProd = dao.getProductById(savedProductId)
+            val savedVars = dao.getVariantsForProduct(savedProductId)
+            if (savedProd != null) {
+                pushOrQueueUpsert(
+                    table = SupabaseCloudService.TABLE_PRODUCTS,
+                    conflictColumn = "id",
+                    recordKey = savedProductId.toString(),
+                    payloadJson = cloudSync.productToJson(savedProd, savedVars).toString()
+                )
+            }
+
+            // 4. Create Stock Batch in lotes_stock if stock_inicial > 0 and not a service
+            if (!rowIsService && row.initialStock > 0.0) {
+                val batchEntity = StockBatchEntity(
+                    productId = savedProductId,
+                    variantId = null,
+                    batchNumber = "XLS-${System.currentTimeMillis() % 100000}-${idx + 1}",
+                    quantityRemaining = row.initialStock,
+                    expiryDateEpochDay = expiryEpochDay,
+                    notes = "Importación Excel (.xlsx)"
+                )
+                val batchId = dao.insertBatch(batchEntity)
+                createdStockBatches++
+                pushOrQueueUpsert(
+                    table = SupabaseCloudService.TABLE_STOCK_BATCHES,
+                    conflictColumn = "id",
+                    recordKey = batchId.toString(),
+                    payloadJson = cloudSync.batchToJson(batchEntity.copy(id = batchId)).toString()
+                )
+            }
+        }
+
+        val settings = dao.getSettings() ?: StoreSettingsEntity()
+        val cloudOk = if (cloudSync.isConfigured(settings)) {
+            cloudSync.flushPendingOps(dao, settings) == 0
+        } else false
+
+        return ExcelImportSummary(
+            createdProducts = createdProducts,
+            updatedProducts = updatedProducts,
+            createdCategories = createdCategories,
+            createdSubcategories = createdSubcategories,
+            createdStockBatches = createdStockBatches,
+            skippedRows = skippedRows,
+            syncedToCloud = cloudOk
+        )
+    }
+
     override suspend fun deleteProduct(productId: Long) {
         dao.deleteProduct(productId)
         pushOrQueueDelete(SupabaseCloudService.TABLE_PRODUCTS, "id", productId.toString())
@@ -710,6 +931,7 @@ class RoomDagusStorageService(
 
     override suspend fun completeSale(
         cartItems: List<CartItem>,
+        documentType: PosDocumentType,
         customerDocType: CustomerDocType,
         customerDocNumber: String,
         customerName: String,
@@ -718,44 +940,75 @@ class RoomDagusStorageService(
         paymentMethod: PaymentMethod,
         amountReceived: Double,
         attendedBy: String,
+        validityDays: Int?,
+        dispatchGuide: DispatchGuideInfo?,
+        deductStockOnDispatch: Boolean,
+        convertedFromQuote: String?,
         notes: String
     ): SaleWithItems {
+        val cleanDocDigits = customerDocNumber.filter { it.isDigit() }
+        if (documentType == PosDocumentType.FACTURA && cleanDocDigits.length != 11) {
+            throw IllegalArgumentException("Para emitir una Factura el cliente debe tener RUC de 11 dígitos.")
+        }
+
         val currentSettings = dao.getSettings() ?: StoreSettingsEntity()
 
-        val (series, correlative, docTypeLabel, updatedSettings) = when {
-            currentSettings.sunatEnabled && customerDocType == CustomerDocType.RUC -> {
-                val c = currentSettings.nextFacturaCorrelative
-                Quad(
-                    currentSettings.facturaSeries,
-                    c,
-                    "FACTURA ELECTRÓNICA",
-                    currentSettings.copy(nextFacturaCorrelative = c + 1)
-                )
-            }
-            currentSettings.sunatEnabled -> {
+        val (series, correlative, docTypeLabel, updatedSettings) = when (documentType) {
+            PosDocumentType.BOLETA -> {
                 val c = currentSettings.nextBoletaCorrelative
-                Quad(
-                    currentSettings.boletaSeries,
-                    c,
-                    "BOLETA DE VENTA ELECTRÓNICA",
-                    currentSettings.copy(nextBoletaCorrelative = c + 1)
-                )
+                val s = currentSettings.boletaSeries.ifBlank { "B001" }
+                Quad(s, c, PosDocumentType.BOLETA.documentTypeLabel, currentSettings.copy(nextBoletaCorrelative = c + 1))
             }
-            else -> {
+            PosDocumentType.FACTURA -> {
+                val c = currentSettings.nextFacturaCorrelative
+                val s = currentSettings.facturaSeries.ifBlank { "F001" }
+                Quad(s, c, PosDocumentType.FACTURA.documentTypeLabel, currentSettings.copy(nextFacturaCorrelative = c + 1))
+            }
+            PosDocumentType.COTIZACION -> {
+                val c = currentSettings.nextQuoteCorrelative
+                val s = currentSettings.quoteSeries.ifBlank { "COT1" }
+                Quad(s, c, PosDocumentType.COTIZACION.documentTypeLabel, currentSettings.copy(nextQuoteCorrelative = c + 1))
+            }
+            PosDocumentType.GUIA_REMISION -> {
+                val c = currentSettings.nextGuiaCorrelative
+                val s = currentSettings.guiaSeries.ifBlank { "T001" }
+                Quad(s, c, PosDocumentType.GUIA_REMISION.documentTypeLabel, currentSettings.copy(nextGuiaCorrelative = c + 1))
+            }
+            PosDocumentType.NOTA_VENTA -> {
                 val c = currentSettings.nextInternalCorrelative
-                Quad(
-                    currentSettings.internalSeries,
-                    c,
-                    "NOTA DE VENTA",
-                    currentSettings.copy(nextInternalCorrelative = c + 1)
-                )
+                val s = currentSettings.internalSeries.ifBlank { "NV01" }
+                Quad(s, c, PosDocumentType.NOTA_VENTA.documentTypeLabel, currentSettings.copy(nextInternalCorrelative = c + 1))
             }
         }
 
         val fullNumber = "$series-${String.format(Locale.US, "%06d", correlative)}"
-        val total = cartItems.sumOf { it.subtotal }
-        val received = if (paymentMethod == PaymentMethod.EFECTIVO) amountReceived else total
-        val change = if (paymentMethod == PaymentMethod.EFECTIVO) (received - total).coerceAtLeast(0.0) else 0.0
+        val breakdown = SunatTaxCalculator.breakdownFromCart(cartItems)
+        val total = breakdown.totalAmount
+        val received = if (documentType == PosDocumentType.COTIZACION || documentType == PosDocumentType.GUIA_REMISION) {
+            total
+        } else if (paymentMethod == PaymentMethod.EFECTIVO) {
+            amountReceived
+        } else {
+            total
+        }
+        val change = if (documentType != PosDocumentType.COTIZACION &&
+            documentType != PosDocumentType.GUIA_REMISION &&
+            paymentMethod == PaymentMethod.EFECTIVO
+        ) {
+            (received - total).coerceAtLeast(0.0)
+        } else 0.0
+
+        val notesJson = DocumentNotesHelper.encode(
+            meta = DocumentNotesMetadata(
+                docKind = documentType.name,
+                validityDays = if (documentType == PosDocumentType.COTIZACION) (validityDays ?: 7).coerceAtLeast(1) else null,
+                convertedFromQuote = convertedFromQuote?.takeIf { it.isNotBlank() },
+                dispatchGuide = if (documentType == PosDocumentType.GUIA_REMISION) dispatchGuide else null,
+                deductStockOnDispatch = deductStockOnDispatch,
+                userNotes = notes.trim()
+            ),
+            breakdown = breakdown
+        )
 
         val saleEntity = SaleEntity(
             series = series,
@@ -773,7 +1026,7 @@ class RoomDagusStorageService(
             amountReceived = received,
             changeGiven = change,
             attendedBy = attendedBy.trim().ifEmpty { "Administrador DAGUS" },
-            notes = notes.trim()
+            notes = notesJson
         )
 
         val saleId = dao.insertSale(saleEntity)
@@ -791,22 +1044,32 @@ class RoomDagusStorageService(
                 isPriceEdited = item.isPriceEdited,
                 isFreeSale = item.isFreeSale,
                 conversionFactor = item.conversionFactor,
-                subtotal = item.subtotal
+                subtotal = item.subtotal,
+                taxType = item.taxType.name,
+                igvAmount = item.igvAmount
             )
         }
         dao.insertSaleItems(itemEntities)
         dao.upsertSettings(updatedSettings)
 
+        val shouldDeductStock = when (documentType) {
+            PosDocumentType.COTIZACION -> false
+            PosDocumentType.GUIA_REMISION -> deductStockOnDispatch
+            else -> true
+        }
+
         val affectedProductIds = mutableSetOf<Long>()
-        cartItems.filter { !it.isFreeSale && it.productId != null }.forEach { item ->
-            val pid = item.productId!!
-            affectedProductIds.add(pid)
-            val baseQtyToDeduct = item.quantity * item.conversionFactor
-            dao.deductStockFefo(
-                productId = pid,
-                variantId = item.variantId,
-                baseQtyToDeduct = baseQtyToDeduct
-            )
+        if (shouldDeductStock) {
+            cartItems.filter { !it.isFreeSale && !it.isService && it.productId != null }.forEach { item ->
+                val pid = item.productId!!
+                affectedProductIds.add(pid)
+                val baseQtyToDeduct = item.quantity * item.conversionFactor
+                dao.deductStockFefo(
+                    productId = pid,
+                    variantId = item.variantId,
+                    baseQtyToDeduct = baseQtyToDeduct
+                )
+            }
         }
 
         val savedSale = saleEntity.copy(id = saleId)
@@ -833,6 +1096,61 @@ class RoomDagusStorageService(
 
     override suspend fun saveSettings(settings: StoreSettingsEntity) {
         dao.upsertSettings(settings.copy(id = 1))
+    }
+
+    override suspend fun saveAndUploadStoreLogo(localPngPath: String): Result<String> {
+        val current = dao.getSettings() ?: StoreSettingsEntity()
+        val localFile = File(localPngPath)
+        if (!localFile.exists()) {
+            return Result.failure(IllegalArgumentException("No se encontró el archivo de logo local"))
+        }
+        val remoteUrl = if (cloudSync.isConfigured(current)) {
+            cloudSync.uploadStoreLogo(localFile, current).getOrNull()
+        } else null
+
+        val storedValue = remoteUrl ?: localPngPath
+        dao.upsertSettings(current.copy(id = 1, logoUri = storedValue))
+        return if (remoteUrl != null) {
+            Result.success("Logo guardado y sincronizado con Supabase Storage")
+        } else {
+            Result.success("Logo guardado localmente")
+        }
+    }
+
+    override suspend fun removeStoreLogo(): Boolean {
+        val current = dao.getSettings() ?: StoreSettingsEntity()
+        if (cloudSync.isConfigured(current)) {
+            cloudSync.deleteStoreLogo(current)
+        }
+        dao.upsertSettings(current.copy(id = 1, logoUri = ""))
+        return true
+    }
+
+    override suspend fun sendSaleToSunat(saleWithItems: SaleWithItems): SaleWithItems {
+        if (!ApisPeruBillingService.shouldSendToSunat(saleWithItems.documentType)) {
+            return saleWithItems
+        }
+        val settings = dao.getSettings() ?: StoreSettingsEntity()
+        val result = apisPeruBilling.sendDocument(saleWithItems, settings)
+        return updateSaleSunatResult(saleWithItems.sale.id, result) ?: saleWithItems
+    }
+
+    override suspend fun updateSaleSunatResult(saleId: Long, sunatResult: SunatBillingResult): SaleWithItems? {
+        val sale = dao.getSaleById(saleId) ?: return null
+        val items = dao.getSaleItemsForSale(saleId)
+        val existingMeta = DocumentNotesHelper.decode(sale.notes, sale)
+        val updatedMeta = existingMeta.copy(sunatBilling = sunatResult)
+        val breakdown = SunatTaxCalculator.breakdownFromSaleItems(items)
+        val updatedNotes = DocumentNotesHelper.encode(updatedMeta, breakdown)
+        val updatedSale = sale.copy(notes = updatedNotes)
+        dao.updateSale(updatedSale)
+        pushOrQueueUpsert(
+            table = SupabaseCloudService.TABLE_SALES,
+            conflictColumn = "full_number",
+            recordKey = updatedSale.fullNumber,
+            payloadJson = cloudSync.saleToJson(updatedSale, items).toString()
+        )
+        return SaleWithItems(sale = updatedSale, items = items)
     }
 
     private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)

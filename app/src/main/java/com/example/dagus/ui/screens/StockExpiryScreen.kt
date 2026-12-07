@@ -93,15 +93,19 @@ fun StockExpiryScreen(
     var preselectedProductForRestock by remember { mutableStateOf<ProductWithDetails?>(null) }
     var adjustingBatch by remember { mutableStateOf<Pair<ProductWithDetails, StockBatchEntity>?>(null) }
 
-    val filteredProducts = remember(snapshot.products, filterMode) {
+    val physicalProducts = remember(snapshot.products) {
+        snapshot.products.filter { !it.product.isService }
+    }
+
+    val filteredProducts = remember(physicalProducts, filterMode) {
         when (filterMode) {
-            StockFilterMode.ALL -> snapshot.products
-            StockFilterMode.OUT_OF_STOCK -> snapshot.products.filter { it.stockStatus == StockStatus.OUT_OF_STOCK }
-            StockFilterMode.LOW_STOCK -> snapshot.products.filter { it.stockStatus == StockStatus.LOW }
-            StockFilterMode.EXPIRING_SOON -> snapshot.products.filter { p ->
+            StockFilterMode.ALL -> physicalProducts
+            StockFilterMode.OUT_OF_STOCK -> physicalProducts.filter { it.stockStatus == StockStatus.OUT_OF_STOCK }
+            StockFilterMode.LOW_STOCK -> physicalProducts.filter { it.stockStatus == StockStatus.LOW }
+            StockFilterMode.EXPIRING_SOON -> physicalProducts.filter { p ->
                 p.batches.any { it.quantityRemaining > 0.0001 && computeExpiryStatus(it.expiryDateEpochDay) == ExpiryStatus.EXPIRING_SOON }
             }
-            StockFilterMode.EXPIRED -> snapshot.products.filter { p ->
+            StockFilterMode.EXPIRED -> physicalProducts.filter { p ->
                 p.batches.any { it.quantityRemaining > 0.0001 && computeExpiryStatus(it.expiryDateEpochDay) == ExpiryStatus.EXPIRED }
             }
         }
@@ -239,9 +243,9 @@ fun StockExpiryScreen(
         }
     }
 
-    if (showRestockDialog && snapshot.products.isNotEmpty()) {
+    if (showRestockDialog && physicalProducts.isNotEmpty()) {
         RegisterStockEntryDialog(
-            products = snapshot.products,
+            products = physicalProducts,
             preselected = preselectedProductForRestock,
             onSave = { prodId, varId, batchNum, qty, expiry, notes ->
                 viewModel.registerStockEntry(prodId, varId, batchNum, qty, expiry, notes)

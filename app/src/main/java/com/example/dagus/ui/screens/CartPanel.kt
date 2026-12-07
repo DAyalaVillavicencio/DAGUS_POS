@@ -15,6 +15,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -23,11 +25,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.LocalShipping
 import androidx.compose.material.icons.rounded.Payments
 import androidx.compose.material.icons.rounded.PersonSearch
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Remove
+import androidx.compose.material.icons.rounded.RequestQuote
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.ShoppingCartCheckout
 import androidx.compose.material.icons.rounded.SwapHoriz
@@ -45,11 +50,13 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -70,8 +77,12 @@ import com.example.dagus.data.local.ProductVariantEntity
 import com.example.dagus.data.local.StoreSettingsEntity
 import com.example.dagus.data.model.CartItem
 import com.example.dagus.data.model.CustomerDocType
+import com.example.dagus.data.model.DispatchGuideInfo
 import com.example.dagus.data.model.PaymentMethod
+import com.example.dagus.data.model.PosDocumentType
 import com.example.dagus.data.model.SunatUnits
+import com.example.dagus.data.model.TaxAffectation
+import com.example.dagus.data.model.TransferReasons
 import com.example.dagus.data.model.formatMoney
 import com.example.dagus.data.model.formatQty
 import com.example.dagus.ui.viewmodel.PosCartUiState
@@ -96,9 +107,14 @@ fun PosCartPanel(
     onStepQty: (String, Double) -> Unit,
     onSetQty: (String, Double) -> Unit,
     onSetPrice: (String, Double) -> Unit,
+    onSetItemTaxType: (String, TaxAffectation) -> Unit,
     onSwitchVariant: (String, ProductVariantEntity) -> Unit,
     onRemoveItem: (String) -> Unit,
     onClearCart: () -> Unit,
+    onDocumentTypeChange: (PosDocumentType) -> Unit,
+    onQuoteValidityDaysChange: (String) -> Unit,
+    onDispatchGuideChange: (DispatchGuideInfo) -> Unit,
+    onDeductStockOnDispatchChange: (Boolean) -> Unit,
     onDocTypeChange: (CustomerDocType) -> Unit,
     onDocNumberChange: (String) -> Unit,
     onLookupCustomer: (Boolean) -> Unit,
@@ -112,6 +128,11 @@ fun PosCartPanel(
 ) {
     var editingPriceItem by remember { mutableStateOf<CartItem?>(null) }
     var editingQtyItem by remember { mutableStateOf<CartItem?>(null) }
+    var motivoMenuExpanded by remember { mutableStateOf(false) }
+
+    val docType = cartState.documentType
+    val breakdown = cartState.sunatBreakdown
+    val needsPayment = docType != PosDocumentType.COTIZACION && docType != PosDocumentType.GUIA_REMISION
 
     Column(
         modifier = modifier
@@ -120,23 +141,70 @@ fun PosCartPanel(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Cart header
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = "Cesta de Venta (${cartState.itemCount})",
-                style = MaterialTheme.typography.titleMedium,
-                color = DagusNavy
-            )
-            if (cartState.items.isNotEmpty()) {
-                TextButton(
-                    onClick = onClearCart,
-                    modifier = Modifier.testTag("clear_cart_button")
+        // Multi-document selector (Nota de Venta, Boleta, Factura, Cotización, Guía Remisión)
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text("Vaciar", color = RedCritical)
+                    Icon(Icons.Rounded.Description, contentDescription = null, tint = DagusNavy, modifier = Modifier.size(18.dp))
+                    Text(
+                        text = "Tipo de Comprobante / Documento",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = DagusNavy
+                    )
+                }
+                if (cartState.items.isNotEmpty()) {
+                    TextButton(
+                        onClick = onClearCart,
+                        modifier = Modifier.testTag("clear_cart_button")
+                    ) {
+                        Text("Vaciar (${cartState.itemCount})", color = RedCritical)
+                    }
+                }
+            }
+
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(PosDocumentType.entries) { type ->
+                    val selected = docType == type
+                    val seriesLabel = type.resolveSeries(settings)
+                    FilterChip(
+                        selected = selected,
+                        onClick = { onDocumentTypeChange(type) },
+                        label = {
+                            Text(
+                                text = "${type.shortLabel} ($seriesLabel)",
+                                maxLines = 1,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = DagusNavy,
+                            selectedLabelColor = Color.White
+                        ),
+                        modifier = Modifier.testTag("doc_kind_${type.name}")
+                    )
+                }
+            }
+
+            cartState.convertedFromQuote?.let { quoteNum ->
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = DagusSkySoft,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Convirtiendo Cotización $quoteNum a ${docType.shortLabel}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = DagusNavy,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
                 }
             }
         }
@@ -161,7 +229,7 @@ fun PosCartPanel(
                     )
                     Text("Tu cesta está vacía", style = MaterialTheme.typography.titleSmall, color = DagusNavy)
                     Text(
-                        "Toca un producto del catálogo o usa \"+ Venta Libre\" para comenzar a cobrar.",
+                        "Toca un producto o usa \"+ Servicio / Libre\" para emitir ${docType.shortLabel}.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -176,12 +244,134 @@ fun PosCartPanel(
                     onStepQty = { delta -> onStepQty(item.cartKey, delta) },
                     onOpenQtyEditor = { editingQtyItem = item },
                     onOpenPriceEditor = { editingPriceItem = item },
+                    onSetTaxType = { newTax -> onSetItemTaxType(item.cartKey, newTax) },
                     onSwitchVariant = { newVar -> onSwitchVariant(item.cartKey, newVar) },
                     onRemove = { onRemoveItem(item.cartKey) }
                 )
             }
 
             HorizontalDivider()
+
+            // Cotización specific block
+            if (docType == PosDocumentType.COTIZACION) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = DagusSkySoft,
+                    border = BorderStroke(1.dp, DagusSky.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(Icons.Rounded.RequestQuote, contentDescription = null, tint = DagusNavy, modifier = Modifier.size(18.dp))
+                            Text("Configuración de Cotización", style = MaterialTheme.typography.titleSmall, color = DagusNavy)
+                        }
+                        Text(
+                            text = "No descuenta stock del inventario. Desde el Historial podrás convertirla a Boleta, Factura o Nota.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = DagusNavy
+                        )
+                        OutlinedTextField(
+                            value = cartState.quoteValidityDays,
+                            onValueChange = onQuoteValidityDaysChange,
+                            label = { Text("Días de vigencia") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("quote_validity_days_input")
+                        )
+                    }
+                }
+            }
+
+            // Guía de Remisión specific block
+            if (docType == PosDocumentType.GUIA_REMISION) {
+                val dg = cartState.dispatchGuide
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color.White,
+                    border = BorderStroke(1.dp, DagusNavy.copy(alpha = 0.3f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(Icons.Rounded.LocalShipping, contentDescription = null, tint = DagusNavy, modifier = Modifier.size(18.dp))
+                            Text("Guía de Remisión Remitente (T001)", style = MaterialTheme.typography.titleSmall, color = DagusNavy)
+                        }
+                        Box {
+                            OutlinedButton(
+                                onClick = { motivoMenuExpanded = true },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Motivo: ${dg.motivoTraslado}", maxLines = 1)
+                            }
+                            DropdownMenu(
+                                expanded = motivoMenuExpanded,
+                                onDismissRequest = { motivoMenuExpanded = false }
+                            ) {
+                                TransferReasons.all.forEach { reason ->
+                                    DropdownMenuItem(
+                                        text = { Text(reason) },
+                                        onClick = {
+                                            onDispatchGuideChange(dg.copy(motivoTraslado = reason))
+                                            motivoMenuExpanded = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                        OutlinedTextField(
+                            value = dg.puntoPartida,
+                            onValueChange = { onDispatchGuideChange(dg.copy(puntoPartida = it)) },
+                            label = { Text("Punto de Partida *") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().testTag("guia_partida_input")
+                        )
+                        OutlinedTextField(
+                            value = dg.puntoLlegada,
+                            onValueChange = { onDispatchGuideChange(dg.copy(puntoLlegada = it)) },
+                            label = { Text("Punto de Llegada *") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().testTag("guia_llegada_input")
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = dg.placaVehiculo,
+                                onValueChange = { onDispatchGuideChange(dg.copy(placaVehiculo = it.uppercase())) },
+                                label = { Text("Placa Vehículo") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedTextField(
+                                value = dg.pesoBrutoTotalKgm,
+                                onValueChange = { onDispatchGuideChange(dg.copy(pesoBrutoTotalKgm = it)) },
+                                label = { Text("Peso Bruto (KGM)") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        OutlinedTextField(
+                            value = dg.conductorDocLicencia,
+                            onValueChange = { onDispatchGuideChange(dg.copy(conductorDocLicencia = it)) },
+                            label = { Text("DNI / Licencia del Conductor") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Descontar stock al emitir", style = MaterialTheme.typography.bodySmall, color = DagusNavy)
+                            Switch(
+                                checked = cartState.deductStockOnDispatch,
+                                onCheckedChange = onDeductStockOnDispatchChange
+                            )
+                        }
+                    }
+                }
+            }
 
             // Customer Identification Card (APIsPeru DNI/RUC + Smart Cache)
             Surface(
@@ -201,10 +391,26 @@ fun PosCartPanel(
                     ) {
                         Text("Identificación del Cliente", style = MaterialTheme.typography.titleSmall, color = DagusNavy)
                         Text(
-                            text = "Auto DNI (8) / RUC (11)",
+                            text = if (docType == PosDocumentType.FACTURA) "RUC 11 dígitos obligatorio" else "Auto DNI (8) / RUC (11)",
                             style = MaterialTheme.typography.labelSmall,
-                            color = DagusSky
+                            color = if (docType == PosDocumentType.FACTURA) AmberWarning else DagusSky,
+                            fontWeight = if (docType == PosDocumentType.FACTURA) FontWeight.Bold else FontWeight.Normal
                         )
+                    }
+
+                    if (docType == PosDocumentType.FACTURA && cartState.docNumber.filter { it.isDigit() }.length != 11) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = AmberContainer,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "Para emitir Factura (F001), el cliente debe tener un RUC válido de 11 dígitos.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AmberOnContainer,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
                     }
 
                     SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
@@ -212,6 +418,7 @@ fun PosCartPanel(
                             SegmentedButton(
                                 selected = cartState.docType == type,
                                 onClick = { onDocTypeChange(type) },
+                                enabled = docType != PosDocumentType.FACTURA || type == CustomerDocType.RUC,
                                 shape = SegmentedButtonDefaults.itemShape(idx, CustomerDocType.entries.size),
                                 modifier = Modifier.testTag("doc_type_${type.name}")
                             ) {
@@ -275,7 +482,6 @@ fun PosCartPanel(
                         }
                     }
 
-                    // SUNAT Status Badge (ACTIVO / HABIDO in emerald, BAJA / NO HABIDO in red/amber)
                     if (cartState.sunatEstado.isNotBlank() || cartState.sunatCondicion.isNotBlank()) {
                         val estado = cartState.sunatEstado.uppercase()
                         val condicion = cartState.sunatCondicion.uppercase()
@@ -329,7 +535,6 @@ fun PosCartPanel(
                         }
                     }
 
-                    // Cache / Live Lookup Feedback + "Actualizar datos" button when served from cache
                     cartState.lookupFeedback?.let { feedback ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -429,106 +634,160 @@ fun PosCartPanel(
                 }
             }
 
-            // Payment Method & Cash Change
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = Color.White,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+            // Payment Method & Cash Change (only when paying/billing, hidden for Cotización & Guía)
+            if (needsPayment) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color.White,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("Método de Pago", style = MaterialTheme.typography.titleSmall, color = DagusNavy)
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        PaymentMethod.entries.forEach { method ->
-                            FilterChip(
-                                selected = cartState.paymentMethod == method,
-                                onClick = { onPaymentMethodChange(method) },
-                                label = { Text(method.label) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = DagusNavy,
-                                    selectedLabelColor = Color.White
-                                ),
-                                modifier = Modifier.testTag("pay_method_${method.name}")
-                            )
-                        }
-                    }
-
-                    if (cartState.paymentMethod == PaymentMethod.EFECTIVO) {
-                        OutlinedTextField(
-                            value = cartState.amountReceivedInput,
-                            onValueChange = onAmountReceivedChange,
-                            label = { Text("Monto recibido (${settings.currencySymbol})") },
-                            placeholder = { Text(formatMoney(cartState.totalAmount)) },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("cash_received_input")
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        Text("Método de Pago", style = MaterialTheme.typography.titleSmall, color = DagusNavy)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            listOf(
-                                "Exacto" to cartState.totalAmount,
-                                "S/ 20" to 20.0,
-                                "S/ 50" to 50.0,
-                                "S/ 100" to 100.0
-                            ).forEach { (label, amount) ->
-                                Surface(
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = DagusSkySoft,
-                                    border = BorderStroke(1.dp, DagusSky.copy(alpha = 0.35f)),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clickable { onAmountReceivedChange(formatMoney(amount)) }
-                                ) {
-                                    Text(
-                                        text = label,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = DagusNavy,
-                                        modifier = Modifier.padding(vertical = 8.dp),
-                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                                    )
-                                }
+                            PaymentMethod.entries.forEach { method ->
+                                FilterChip(
+                                    selected = cartState.paymentMethod == method,
+                                    onClick = { onPaymentMethodChange(method) },
+                                    label = { Text(method.label) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = DagusNavy,
+                                        selectedLabelColor = Color.White
+                                    ),
+                                    modifier = Modifier.testTag("pay_method_${method.name}")
+                                )
                             }
                         }
 
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = EmeraldContainer,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
+                        if (cartState.paymentMethod == PaymentMethod.EFECTIVO) {
+                            OutlinedTextField(
+                                value = cartState.amountReceivedInput,
+                                onValueChange = onAmountReceivedChange,
+                                label = { Text("Monto recibido (${settings.currencySymbol})") },
+                                placeholder = { Text(formatMoney(cartState.totalAmount)) },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                                    .testTag("cash_received_input")
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Text("Vuelto a entregar:", style = MaterialTheme.typography.labelLarge, color = EmeraldOnContainer)
-                                Text(
-                                    text = "${settings.currencySymbol} ${formatMoney(cartState.changeDue)}",
-                                    style = MaterialTheme.typography.titleMedium.copy(fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold),
-                                    color = EmeraldOnContainer
-                                )
+                                listOf(
+                                    "Exacto" to cartState.totalAmount,
+                                    "S/ 20" to 20.0,
+                                    "S/ 50" to 50.0,
+                                    "S/ 100" to 100.0
+                                ).forEach { (label, amount) ->
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = DagusSkySoft,
+                                        border = BorderStroke(1.dp, DagusSky.copy(alpha = 0.35f)),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clickable { onAmountReceivedChange(formatMoney(amount)) }
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = DagusNavy,
+                                            modifier = Modifier.padding(vertical = 8.dp),
+                                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                                        )
+                                    }
+                                }
+                            }
+
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = EmeraldContainer,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("Vuelto a entregar:", style = MaterialTheme.typography.labelLarge, color = EmeraldOnContainer)
+                                    Text(
+                                        text = "${settings.currencySymbol} ${formatMoney(cartState.changeDue)}",
+                                        style = MaterialTheme.typography.titleMedium.copy(fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold),
+                                        color = EmeraldOnContainer
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
 
-            // Total & Confirm Sale CTA
+            // SUNAT Tax Breakdown Summary Card
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = DagusSkySoft,
+                border = BorderStroke(1.dp, DagusSky.copy(alpha = 0.35f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("cart_tax_breakdown")
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TaxSummaryRow("Op. Gravada", "${settings.currencySymbol} ${formatMoney(breakdown.opGravada)}")
+                    if (breakdown.opExonerada > 0.0) {
+                        TaxSummaryRow("Op. Exonerada", "${settings.currencySymbol} ${formatMoney(breakdown.opExonerada)}")
+                    }
+                    if (breakdown.opInafecta > 0.0) {
+                        TaxSummaryRow("Op. Inafecta", "${settings.currencySymbol} ${formatMoney(breakdown.opInafecta)}")
+                    }
+                    TaxSummaryRow("I.G.V. (18%)", "${settings.currencySymbol} ${formatMoney(breakdown.igvAmount)}")
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp), color = DagusSky.copy(alpha = 0.3f))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "IMPORTE TOTAL",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = DagusNavy,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "${settings.currencySymbol} ${formatMoney(breakdown.totalAmount)}",
+                            style = MaterialTheme.typography.titleMedium.copy(fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold),
+                            color = EmeraldPrimary
+                        )
+                    }
+                }
+            }
+
+            // Total & Confirm CTA
+            val ctaLabel = when (docType) {
+                PosDocumentType.NOTA_VENTA -> "EMITIR NOTA DE VENTA • ${settings.currencySymbol} ${formatMoney(cartState.totalAmount)}"
+                PosDocumentType.BOLETA -> "EMITIR BOLETA • ${settings.currencySymbol} ${formatMoney(cartState.totalAmount)}"
+                PosDocumentType.FACTURA -> "EMITIR FACTURA • ${settings.currencySymbol} ${formatMoney(cartState.totalAmount)}"
+                PosDocumentType.COTIZACION -> "GENERAR COTIZACIÓN • ${settings.currencySymbol} ${formatMoney(cartState.totalAmount)}"
+                PosDocumentType.GUIA_REMISION -> "EMITIR GUÍA DE REMISIÓN"
+            }
+
             Button(
                 onClick = onConfirmSale,
                 enabled = !cartState.isProcessingSale,
-                colors = ButtonDefaults.buttonColors(containerColor = EmeraldPrimary),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = when (docType) {
+                        PosDocumentType.COTIZACION, PosDocumentType.GUIA_REMISION -> DagusNavy
+                        else -> EmeraldPrimary
+                    }
+                ),
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier
                     .fillMaxWidth()
@@ -538,8 +797,10 @@ fun PosCartPanel(
                 Icon(Icons.Rounded.Payments, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = "COBRAR ${settings.currencySymbol} ${formatMoney(cartState.totalAmount)}",
-                    style = MaterialTheme.typography.titleMedium.copy(fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold)
+                    text = ctaLabel,
+                    style = MaterialTheme.typography.titleSmall.copy(fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
@@ -646,16 +907,34 @@ fun PosCartPanel(
 }
 
 @Composable
+private fun TaxSummaryRow(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(
+            value,
+            style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono, fontWeight = FontWeight.SemiBold),
+            color = DagusNavy
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun CartItemCard(
     item: CartItem,
     currency: String,
     onStepQty: (Double) -> Unit,
     onOpenQtyEditor: () -> Unit,
     onOpenPriceEditor: () -> Unit,
+    onSetTaxType: (TaxAffectation) -> Unit,
     onSwitchVariant: (ProductVariantEntity) -> Unit,
     onRemove: () -> Unit
 ) {
     var showVariantDropdown by remember { mutableStateOf(false) }
+    var showTaxDropdown by remember { mutableStateOf(false) }
     val unitShort = SunatUnits.byCode(item.unitCode).shortLabel
 
     Surface(
@@ -680,16 +959,16 @@ private fun CartItemCard(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
+                    FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                         modifier = Modifier.padding(top = 3.dp)
                     ) {
-                        // Variant badge (interactive dropdown if product has >1 variants)
+                        // Variant badge
                         Box {
                             Surface(
                                 shape = RoundedCornerShape(6.dp),
-                                color = if (item.isFreeSale) Color(0xFFEDE9FE) else DagusSkySoft,
+                                color = if (item.isFreeSale || item.isService) Color(0xFFEDE9FE) else DagusSkySoft,
                                 modifier = Modifier.clickable(enabled = item.availableVariants.size > 1) {
                                     showVariantDropdown = true
                                 }
@@ -733,6 +1012,61 @@ private fun CartItemCard(
                             }
                         }
 
+                        if (item.isService) {
+                            Surface(shape = RoundedCornerShape(6.dp), color = DagusNavy) {
+                                Text(
+                                    text = "SERVICIO",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+
+                        // Tax Affectation inline switcher pill
+                        Box {
+                            val taxBg = when (item.taxType) {
+                                TaxAffectation.GRAVADO -> EmeraldContainer
+                                TaxAffectation.EXONERADO -> DagusSkySoft
+                                TaxAffectation.INAFECTO -> AmberContainer
+                            }
+                            val taxFg = when (item.taxType) {
+                                TaxAffectation.GRAVADO -> EmeraldOnContainer
+                                TaxAffectation.EXONERADO -> DagusNavy
+                                TaxAffectation.INAFECTO -> AmberOnContainer
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = taxBg,
+                                modifier = Modifier
+                                    .clickable { showTaxDropdown = true }
+                                    .testTag("item_tax_pill_${item.cartKey}")
+                            ) {
+                                Text(
+                                    text = item.taxType.shortLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = taxFg,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = showTaxDropdown,
+                                onDismissRequest = { showTaxDropdown = false }
+                            ) {
+                                TaxAffectation.entries.forEach { aff ->
+                                    DropdownMenuItem(
+                                        text = { Text(aff.label) },
+                                        onClick = {
+                                            showTaxDropdown = false
+                                            onSetTaxType(aff)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
                         if (item.isPriceEdited) {
                             Surface(
                                 shape = RoundedCornerShape(6.dp),
@@ -762,7 +1096,6 @@ private fun CartItemCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Quantity stepper + decimal tap editor
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
@@ -790,7 +1123,6 @@ private fun CartItemCard(
                     }
                 }
 
-                // Tappable Unit Price editor
                 Surface(
                     shape = RoundedCornerShape(8.dp),
                     color = if (item.isPriceEdited) AmberContainer.copy(alpha = 0.7f) else DagusSkySoft,
@@ -817,7 +1149,6 @@ private fun CartItemCard(
                     }
                 }
 
-                // Subtotal
                 Text(
                     text = "$currency ${formatMoney(item.subtotal)}",
                     style = MaterialTheme.typography.titleSmall.copy(fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold),
@@ -827,3 +1158,4 @@ private fun CartItemCard(
         }
     }
 }
+

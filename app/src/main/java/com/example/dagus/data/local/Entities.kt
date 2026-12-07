@@ -47,6 +47,8 @@ data class ProductEntity(
     val drawableKey: String? = null,
     val tracksExpiry: Boolean = false,
     val hasIndependentVariantStock: Boolean = false,
+    val isService: Boolean = false,
+    val taxType: String = "GRAVADO",
     val createdAtMillis: Long = System.currentTimeMillis()
 )
 
@@ -143,25 +145,33 @@ data class SaleItemEntity(
     val isPriceEdited: Boolean,
     val isFreeSale: Boolean,
     val conversionFactor: Double,
-    val subtotal: Double
+    val subtotal: Double,
+    val taxType: String = "GRAVADO",
+    val igvAmount: Double = 0.0
 )
 
 @Entity(tableName = "store_settings")
 data class StoreSettingsEntity(
     @PrimaryKey val id: Int = 1,
-    val tradeName: String = "DAGUS",
-    val ruc: String = "1032486228",
-    val address: String = "Plaza de Armas de Lucma s/n",
+    val tradeName: String = com.example.dagus.data.model.ApisPeruBillingDefaults.DEFAULT_TRADE_NAME,
+    val razonSocial: String = com.example.dagus.data.model.ApisPeruBillingDefaults.DEFAULT_RAZON_SOCIAL,
+    val ruc: String = com.example.dagus.data.model.ApisPeruBillingDefaults.DEFAULT_RUC,
+    val address: String = com.example.dagus.data.model.ApisPeruBillingDefaults.DEFAULT_ADDRESS,
     val currencySymbol: String = "S/",
     val internalSeries: String = "NV01",
     val nextInternalCorrelative: Int = 1,
-    val sunatEnabled: Boolean = false,
-    val sunatApiUrl: String = "",
-    val sunatApiToken: String = "",
+    val sunatEnabled: Boolean = true,
+    val sunatApiUrl: String = com.example.dagus.data.model.ApisPeruBillingDefaults.DEFAULT_SUNAT_API_URL,
+    val sunatApiToken: String = com.example.dagus.data.model.ApisPeruBillingDefaults.DEFAULT_SUNAT_API_TOKEN,
     val boletaSeries: String = "B001",
     val nextBoletaCorrelative: Int = 1,
     val facturaSeries: String = "F001",
     val nextFacturaCorrelative: Int = 1,
+    val quoteSeries: String = "COT1",
+    val nextQuoteCorrelative: Int = 1,
+    val guiaSeries: String = "T001",
+    val nextGuiaCorrelative: Int = 1,
+    val logoUri: String = "",
     val dniRucApiUrl: String = "",
     val dniRucApiToken: String = "",
     val whatsappApiUrl: String = "",

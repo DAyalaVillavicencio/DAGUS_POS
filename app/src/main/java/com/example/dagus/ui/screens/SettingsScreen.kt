@@ -1,8 +1,16 @@
 package com.example.dagus.ui.screens
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -15,21 +23,28 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Api
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.CloudSync
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.ManageAccounts
 import androidx.compose.material.icons.rounded.Receipt
 import androidx.compose.material.icons.rounded.Save
-import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material.icons.rounded.Storefront
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -45,25 +60,25 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.material.icons.rounded.CloudDone
-import androidx.compose.material.icons.rounded.CloudOff
-import androidx.compose.material.icons.rounded.Sync
-import androidx.compose.material3.CircularProgressIndicator
+import coil.compose.AsyncImage
 import com.example.BuildConfig
 import com.example.dagus.data.local.PosUserEntity
 import com.example.dagus.data.local.StoreSettingsEntity
+import com.example.dagus.data.model.ApisPeruBillingDefaults
 import com.example.dagus.data.model.UserRole
 import com.example.dagus.data.repository.MAX_POS_USERS
 import com.example.dagus.data.service.RealtimeConnectionState
+import com.example.dagus.data.service.ReceiptPrintService
 import com.example.dagus.data.service.SupabaseConfigResolver
 import com.example.dagus.ui.components.DagusGradientHeader
 import com.example.dagus.ui.viewmodel.AuthSessionState
@@ -91,16 +106,30 @@ fun SettingsScreen(
     onUpdateUser: (Long, String, String, UserRole, Boolean, String?, (Boolean, String) -> Unit) -> Unit,
     onDeleteUser: (Long) -> Unit,
     onSyncUsersNow: () -> Unit,
+    onPickStoreLogo: (Uri) -> Unit = {},
+    onRemoveStoreLogo: () -> Unit = {},
     onLogout: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     var selectedSection by remember { mutableIntStateOf(0) }
 
+    val logoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            onPickStoreLogo(uri)
+        }
+    }
+
     var tradeName by remember(settings) { mutableStateOf(settings.tradeName) }
+    var razonSocial by remember(settings) { mutableStateOf(settings.razonSocial) }
     var ruc by remember(settings) { mutableStateOf(settings.ruc) }
     var address by remember(settings) { mutableStateOf(settings.address) }
     var currencySymbol by remember(settings) { mutableStateOf(settings.currencySymbol) }
     var internalSeries by remember(settings) { mutableStateOf(settings.internalSeries) }
+    var quoteSeries by remember(settings) { mutableStateOf(settings.quoteSeries) }
+    var guiaSeries by remember(settings) { mutableStateOf(settings.guiaSeries) }
 
     var dniRucApiUrl by remember(settings) { mutableStateOf(settings.dniRucApiUrl) }
     var dniRucApiToken by remember(settings) { mutableStateOf(settings.dniRucApiToken) }
@@ -121,6 +150,7 @@ fun SettingsScreen(
     var sunatEnabled by remember(settings) { mutableStateOf(settings.sunatEnabled) }
     var sunatApiUrl by remember(settings) { mutableStateOf(settings.sunatApiUrl) }
     var sunatApiToken by remember(settings) { mutableStateOf(settings.sunatApiToken) }
+    var showSunatToken by remember { mutableStateOf(false) }
     var boletaSeries by remember(settings) { mutableStateOf(settings.boletaSeries) }
     var facturaSeries by remember(settings) { mutableStateOf(settings.facturaSeries) }
 
@@ -229,7 +259,18 @@ fun SettingsScreen(
                         onValueChange = { tradeName = it },
                         label = { Text("Nombre Comercial") },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_trade_name_input")
+                    )
+                    OutlinedTextField(
+                        value = razonSocial,
+                        onValueChange = { razonSocial = it },
+                        label = { Text("Razón Social (SUNAT)") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_razon_social_input")
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
@@ -237,7 +278,9 @@ fun SettingsScreen(
                             onValueChange = { ruc = it.filter { ch -> ch.isDigit() }.take(11) },
                             label = { Text("RUC") },
                             singleLine = true,
-                            modifier = Modifier.weight(1.4f)
+                            modifier = Modifier
+                                .weight(1.4f)
+                                .testTag("settings_ruc_input")
                         )
                         OutlinedTextField(
                             value = currencySymbol,
@@ -250,9 +293,11 @@ fun SettingsScreen(
                     OutlinedTextField(
                         value = address,
                         onValueChange = { address = it },
-                        label = { Text("Dirección Comercial") },
+                        label = { Text("Dirección Fiscal") },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_address_input")
                     )
                     OutlinedTextField(
                         value = internalSeries,
@@ -261,6 +306,86 @@ fun SettingsScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+
+                    // Logo del Comercio (320px PNG + Supabase Storage productos-imagenes/logo-comercio.png)
+                    val localLogo = remember(settings.logoUri) { ReceiptPrintService.localLogoFile(context) }
+                    val logoModel: Any? = remember(settings.logoUri, localLogo.lastModified()) {
+                        when {
+                            localLogo.exists() && localLogo.length() > 0L -> localLogo
+                            settings.logoUri.isNotBlank() -> settings.logoUri
+                            else -> null
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = DagusSkySoft.copy(alpha = 0.45f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.padding(10.dp)
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = Color.White,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier.size(64.dp)
+                            ) {
+                                if (logoModel != null) {
+                                    AsyncImage(
+                                        model = logoModel,
+                                        contentDescription = "Logo del comercio",
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .padding(4.dp)
+                                    )
+                                } else {
+                                    Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                                        Icon(
+                                            Icons.Rounded.Image,
+                                            contentDescription = "Sin logo",
+                                            tint = DagusNavy.copy(alpha = 0.45f),
+                                            modifier = Modifier.size(28.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text("Logo del Comercio", style = MaterialTheme.typography.titleSmall, color = DagusNavy)
+                                Text(
+                                    text = "Se imprime en Ticket 80mm, Hoja A4 y se comparte en Supabase (productos-imagenes/logo-comercio.png).",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            logoPickerLauncher.launch(
+                                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                            )
+                                        },
+                                        modifier = Modifier.testTag("pick_store_logo_button")
+                                    ) {
+                                        Icon(Icons.Rounded.Image, null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(if (logoModel != null) "Cambiar Logo" else "Subir Logo")
+                                    }
+                                    if (logoModel != null) {
+                                        IconButton(
+                                            onClick = onRemoveStoreLogo,
+                                            modifier = Modifier.testTag("remove_store_logo_button")
+                                        ) {
+                                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "Quitar logo", tint = RedCritical)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // 2. Sincronización Nube (Supabase Realtime + Storage + Offline Queue)
@@ -458,7 +583,7 @@ fun SettingsScreen(
                 // 4. WhatsApp API & Direct Link
                 SettingsSectionCard(
                     title = "Integración WhatsApp",
-                    icon = Icons.Rounded.Send
+                    icon = Icons.AutoMirrored.Rounded.Send
                 ) {
                     OutlinedTextField(
                         value = whatsappCountryCode,
@@ -484,9 +609,9 @@ fun SettingsScreen(
                     )
                 }
 
-                // 5. Future SUNAT Electronic Invoicing Module
+                // 5. SUNAT Electronic Invoicing Module (APIsPeru)
                 SettingsSectionCard(
-                    title = "Facturación Electrónica SUNAT",
+                    title = "Facturación Electrónica SUNAT (APIsPeru)",
                     icon = Icons.Rounded.Receipt
                 ) {
                     Surface(
@@ -503,12 +628,16 @@ fun SettingsScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = if (sunatEnabled) "Modo SUNAT Activo (B001 / F001)" else "Modo Control Interno (Nota de Venta)",
+                                    text = if (sunatEnabled) {
+                                        "Envío Automático a SUNAT Activo"
+                                    } else {
+                                        "Envío Automático Desactivado (Solo Local)"
+                                    },
                                     style = MaterialTheme.typography.titleSmall,
                                     color = if (sunatEnabled) EmeraldOnContainer else DagusNavy
                                 )
                                 Text(
-                                    text = "Activa cuando conectes tu proveedor PSE / OSE.",
+                                    text = "Boletas (B001), Facturas (F001) y Guías (T001) se envían a APIsPeru. Notas de Venta (NV01) y Cotizaciones (COT1) son internas.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -524,17 +653,33 @@ fun SettingsScreen(
                     OutlinedTextField(
                         value = sunatApiUrl,
                         onValueChange = { sunatApiUrl = it },
-                        label = { Text("URL API PSE / OSE SUNAT") },
+                        label = { Text("URL API Facturación (APIsPeru)") },
+                        placeholder = { Text(ApisPeruBillingDefaults.DEFAULT_SUNAT_API_URL) },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("sunat_api_url_input")
                     )
                     OutlinedTextField(
                         value = sunatApiToken,
                         onValueChange = { sunatApiToken = it },
-                        label = { Text("Token API SUNAT") },
-                        visualTransformation = PasswordVisualTransformation(),
+                        label = { Text("Token de Facturación APIsPeru") },
+                        visualTransformation = if (showSunatToken) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(
+                                onClick = { showSunatToken = !showSunatToken },
+                                modifier = Modifier.testTag("toggle_sunat_token_visibility")
+                            ) {
+                                Icon(
+                                    imageVector = if (showSunatToken) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    contentDescription = if (showSunatToken) "Ocultar token SUNAT" else "Mostrar token SUNAT"
+                                )
+                            }
+                        },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("sunat_api_token_input")
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
@@ -552,17 +697,36 @@ fun SettingsScreen(
                             modifier = Modifier.weight(1f)
                         )
                     }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = quoteSeries,
+                            onValueChange = { quoteSeries = it.uppercase().take(6) },
+                            label = { Text("Serie Cotización") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = guiaSeries,
+                            onValueChange = { guiaSeries = it.uppercase().take(6) },
+                            label = { Text("Serie Guía Remisión") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
 
                 Button(
                     onClick = {
                         onSaveSettings(
                             settings.copy(
-                                tradeName = tradeName.trim().ifEmpty { "DAGUS" },
-                                ruc = ruc.trim().ifEmpty { "1032486228" },
-                                address = address.trim().ifEmpty { "Plaza de Armas de Lucma s/n" },
+                                tradeName = tradeName.trim().ifEmpty { ApisPeruBillingDefaults.DEFAULT_TRADE_NAME },
+                                razonSocial = razonSocial.trim().ifEmpty { ApisPeruBillingDefaults.DEFAULT_RAZON_SOCIAL },
+                                ruc = ruc.trim().ifEmpty { ApisPeruBillingDefaults.DEFAULT_RUC },
+                                address = address.trim().ifEmpty { ApisPeruBillingDefaults.DEFAULT_ADDRESS },
                                 currencySymbol = currencySymbol.trim().ifEmpty { "S/" },
                                 internalSeries = internalSeries.trim().ifEmpty { "NV01" },
+                                quoteSeries = quoteSeries.trim().ifEmpty { "COT1" },
+                                guiaSeries = guiaSeries.trim().ifEmpty { "T001" },
                                 dniRucApiUrl = dniRucApiUrl.trim(),
                                 dniRucApiToken = dniRucApiToken.trim(),
                                 whatsappDefaultCountryCode = whatsappCountryCode.trim().ifEmpty { "+51" },
@@ -571,8 +735,8 @@ fun SettingsScreen(
                                 supabaseUrl = supabaseUrl.trim(),
                                 supabaseAnonKey = supabaseAnonKey.trim(),
                                 sunatEnabled = sunatEnabled,
-                                sunatApiUrl = sunatApiUrl.trim(),
-                                sunatApiToken = sunatApiToken.trim(),
+                                sunatApiUrl = sunatApiUrl.trim().ifEmpty { ApisPeruBillingDefaults.DEFAULT_SUNAT_API_URL },
+                                sunatApiToken = sunatApiToken.trim().ifEmpty { ApisPeruBillingDefaults.DEFAULT_SUNAT_API_TOKEN },
                                 boletaSeries = boletaSeries.trim().ifEmpty { "B001" },
                                 facturaSeries = facturaSeries.trim().ifEmpty { "F001" }
                             )

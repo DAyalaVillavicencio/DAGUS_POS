@@ -144,6 +144,9 @@ interface DagusDao {
     @Query("SELECT * FROM sales ORDER BY createdAtMillis DESC")
     suspend fun getAllSales(): List<SaleEntity>
 
+    @Query("SELECT * FROM sales WHERE id = :saleId LIMIT 1")
+    suspend fun getSaleById(saleId: Long): SaleEntity?
+
     @Query("SELECT * FROM sales WHERE fullNumber = :fullNumber LIMIT 1")
     suspend fun getSaleByFullNumber(fullNumber: String): SaleEntity?
 

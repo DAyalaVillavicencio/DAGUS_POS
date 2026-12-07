@@ -13,6 +13,8 @@ import com.example.dagus.data.local.SaleItemEntity
 import com.example.dagus.data.local.StockBatchEntity
 import com.example.dagus.data.local.StoreSettingsEntity
 import com.example.dagus.data.local.SubcategoryEntity
+import com.example.dagus.data.model.SunatTaxCalculator
+import com.example.dagus.data.model.TaxAffectation
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -161,6 +163,75 @@ class SupabaseCloudService {
         }
     }
 
+    suspend fun uploadStoreLogo(
+        localFile: File,
+        settings: StoreSettingsEntity
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val creds = SupabaseConfigResolver.resolve(settings)
+            ?: return@withContext Result.failure(IllegalStateException("Supabase no configurado"))
+        if (!localFile.exists() || localFile.length() <= 0L) {
+            return@withContext Result.failure(IllegalArgumentException("Archivo de logo no encontrado"))
+        }
+        if (localFile.length() > MAX_IMAGE_BYTES) {
+            return@withContext Result.failure(IllegalArgumentException("Logo excede el límite de 6 MB"))
+        }
+
+        val uploadUrl = buildStorageUploadUrl(creds.baseUrl, STORE_LOGO_OBJECT_NAME)
+        val publicUrl = buildPublicImageUrl(creds.baseUrl, STORE_LOGO_OBJECT_NAME)
+
+        try {
+            val bytes = localFile.readBytes()
+            val req = Request.Builder()
+                .url(uploadUrl)
+                .addHeader("apikey", creds.anonKey)
+                .addHeader("Authorization", "Bearer ${creds.anonKey}")
+                .addHeader("x-upsert", "true")
+                .addHeader("Content-Type", "image/png")
+                .post(bytes.toRequestBody("image/png".toMediaType()))
+                .build()
+
+            client.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    Result.success(publicUrl)
+                } else {
+                    Result.failure(Exception("Error al subir logo a Storage (HTTP ${resp.code})"))
+                }
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteStoreLogo(settings: StoreSettingsEntity): Boolean = withContext(Dispatchers.IO) {
+        val creds = SupabaseConfigResolver.resolve(settings) ?: return@withContext false
+        try {
+            val req = Request.Builder()
+                .url(buildStorageUploadUrl(creds.baseUrl, STORE_LOGO_OBJECT_NAME))
+                .addHeader("apikey", creds.anonKey)
+                .addHeader("Authorization", "Bearer ${creds.anonKey}")
+                .delete()
+                .build()
+            client.newCall(req).execute().use { it.isSuccessful || it.code == 404 }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun checkRemoteStoreLogoUrl(creds: SupabaseCredentials): String? {
+        val publicUrl = buildPublicImageUrl(creds.baseUrl, STORE_LOGO_OBJECT_NAME)
+        return try {
+            val req = Request.Builder()
+                .url(publicUrl)
+                .head()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) publicUrl else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     internal fun buildStorageUploadUrl(baseUrl: String, fileName: String): String =
         "${baseUrl.trimEnd('/')}/storage/v1/object/$STORAGE_BUCKET/$fileName"
 
@@ -213,6 +284,8 @@ class SupabaseCloudService {
                     put("sale_price", v.salePrice)
                     put("barcode", v.barcode ?: JSONObject.NULL)
                     put("is_default", v.isDefault)
+                    put("is_service", product.isService)
+                    put("tax_type", TaxAffectation.fromCode(product.taxType).name)
                 }
             )
         }
@@ -264,6 +337,8 @@ class SupabaseCloudService {
                     put("is_free_sale", item.isFreeSale)
                     put("conversion_factor", item.conversionFactor)
                     put("subtotal", item.subtotal)
+                    put("tax_type", TaxAffectation.fromCode(item.taxType).name)
+                    put("igv_amount", item.igvAmount)
                 }
             )
         }
@@ -512,6 +587,15 @@ class SupabaseCloudService {
                         val subIdRaw = if (obj.isNull("subcategory_id")) null else obj.optLong("subcategory_id", 0L).takeIf { it > 0L }
                         val validSubId = subIdRaw?.takeIf { dao.getSubcategoryById(it) != null }
 
+                        val variantsArr = obj.optJSONArray("variants")
+                        var inferredIsService = false
+                        var inferredTaxType = TaxAffectation.GRAVADO.name
+                        if (variantsArr != null && variantsArr.length() > 0) {
+                            val firstV = variantsArr.getJSONObject(0)
+                            inferredIsService = firstV.optBoolean("is_service", false)
+                            inferredTaxType = TaxAffectation.fromCode(firstV.optString("tax_type")).name
+                        }
+
                         val entity = ProductEntity(
                             id = id,
                             name = name,
@@ -526,11 +610,12 @@ class SupabaseCloudService {
                                 ?: existingLocal?.drawableKey,
                             tracksExpiry = obj.optBoolean("tracks_expiry", false),
                             hasIndependentVariantStock = obj.optBoolean("has_independent_variant_stock", false),
+                            isService = inferredIsService,
+                            taxType = inferredTaxType,
                             createdAtMillis = obj.optLong("created_at", existingLocal?.createdAtMillis ?: System.currentTimeMillis())
                         )
                         if (existingLocal != null) dao.updateProduct(entity) else dao.insertProduct(entity)
 
-                        val variantsArr = obj.optJSONArray("variants")
                         if (variantsArr != null && variantsArr.length() > 0) {
                             val keepIds = mutableListOf<Long>()
                             for (vIdx in 0 until variantsArr.length()) {
@@ -630,13 +715,15 @@ class SupabaseCloudService {
                     upsertRecord(TABLE_CUSTOMERS, "doc_number", customerToJson(client).toString(), settings)
                 }
 
-                // 7. Sync ventas (including items JSONB & NV01/B001/F001 correlatives)
+                // 7. Sync ventas (including items JSONB & NV01/B001/F001/COT1/T001 correlatives)
                 val remoteSales = fetchTable(creds, TABLE_SALES, "select=*&order=created_at.desc&limit=300")
                 val localSales = dao.getAllSales()
                 val remoteSaleNumbers = mutableSetOf<String>()
                 var maxInternalCorrelative = settings.nextInternalCorrelative - 1
                 var maxBoletaCorrelative = settings.nextBoletaCorrelative - 1
                 var maxFacturaCorrelative = settings.nextFacturaCorrelative - 1
+                var maxQuoteCorrelative = settings.nextQuoteCorrelative - 1
+                var maxGuiaCorrelative = settings.nextGuiaCorrelative - 1
 
                 if (remoteSales != null) {
                     for (i in 0 until remoteSales.length()) {
@@ -653,6 +740,10 @@ class SupabaseCloudService {
                             maxBoletaCorrelative = correlative
                         } else if (series.equals(settings.facturaSeries, ignoreCase = true) && correlative > maxFacturaCorrelative) {
                             maxFacturaCorrelative = correlative
+                        } else if (series.equals(settings.quoteSeries, ignoreCase = true) && correlative > maxQuoteCorrelative) {
+                            maxQuoteCorrelative = correlative
+                        } else if (series.equals(settings.guiaSeries, ignoreCase = true) && correlative > maxGuiaCorrelative) {
+                            maxGuiaCorrelative = correlative
                         }
 
                         val existingSale = dao.getSaleByFullNumber(fullNumber)
@@ -688,6 +779,13 @@ class SupabaseCloudService {
                             val itemEntities = mutableListOf<SaleItemEntity>()
                             for (idx in 0 until itemsArr.length()) {
                                 val itObj = itemsArr.getJSONObject(idx)
+                                val sub = itObj.optDouble("subtotal", 0.0)
+                                val taxType = TaxAffectation.fromCode(itObj.optString("tax_type"))
+                                val igvAmt = if (itObj.has("igv_amount")) {
+                                    itObj.optDouble("igv_amount", SunatTaxCalculator.computeItemIgv(sub, taxType))
+                                } else {
+                                    SunatTaxCalculator.computeItemIgv(sub, taxType)
+                                }
                                 itemEntities.add(
                                     SaleItemEntity(
                                         saleId = saleId,
@@ -702,7 +800,9 @@ class SupabaseCloudService {
                                         isPriceEdited = itObj.optBoolean("is_price_edited", false),
                                         isFreeSale = itObj.optBoolean("is_free_sale", false),
                                         conversionFactor = itObj.optDouble("conversion_factor", 1.0),
-                                        subtotal = itObj.optDouble("subtotal", 0.0)
+                                        subtotal = sub,
+                                        taxType = taxType.name,
+                                        igvAmount = igvAmt
                                     )
                                 )
                             }
@@ -717,21 +817,34 @@ class SupabaseCloudService {
                     upsertRecord(TABLE_SALES, "full_number", saleToJson(sale, items).toString(), settings)
                 }
 
-                // Keep correlatives synchronized across Web and Android
+                // Keep correlatives & Store Logo synchronized across Web and Android
                 val currentSettings = dao.getSettings() ?: settings
                 val nextInternal = maxOf(currentSettings.nextInternalCorrelative, maxInternalCorrelative + 1)
                 val nextBoleta = maxOf(currentSettings.nextBoletaCorrelative, maxBoletaCorrelative + 1)
                 val nextFactura = maxOf(currentSettings.nextFacturaCorrelative, maxFacturaCorrelative + 1)
+                val nextQuote = maxOf(currentSettings.nextQuoteCorrelative, maxQuoteCorrelative + 1)
+                val nextGuia = maxOf(currentSettings.nextGuiaCorrelative, maxGuiaCorrelative + 1)
+                val remoteLogoUrl = if (currentSettings.logoUri.isBlank()) {
+                    checkRemoteStoreLogoUrl(creds).orEmpty()
+                } else {
+                    currentSettings.logoUri
+                }
                 if (
                     nextInternal != currentSettings.nextInternalCorrelative ||
                     nextBoleta != currentSettings.nextBoletaCorrelative ||
-                    nextFactura != currentSettings.nextFacturaCorrelative
+                    nextFactura != currentSettings.nextFacturaCorrelative ||
+                    nextQuote != currentSettings.nextQuoteCorrelative ||
+                    nextGuia != currentSettings.nextGuiaCorrelative ||
+                    remoteLogoUrl != currentSettings.logoUri
                 ) {
                     dao.upsertSettings(
                         currentSettings.copy(
                             nextInternalCorrelative = nextInternal,
                             nextBoletaCorrelative = nextBoleta,
-                            nextFacturaCorrelative = nextFactura
+                            nextFacturaCorrelative = nextFactura,
+                            nextQuoteCorrelative = nextQuote,
+                            nextGuiaCorrelative = nextGuia,
+                            logoUri = remoteLogoUrl
                         )
                     )
                 }
@@ -757,6 +870,7 @@ class SupabaseCloudService {
 
     companion object {
         const val STORAGE_BUCKET = "productos-imagenes"
+        const val STORE_LOGO_OBJECT_NAME = "logo-comercio.png"
         const val TABLE_USERS = "usuarios_pos"
         const val TABLE_CATEGORIES = "categorias"
         const val TABLE_SUBCATEGORIES = "subcategorias"
