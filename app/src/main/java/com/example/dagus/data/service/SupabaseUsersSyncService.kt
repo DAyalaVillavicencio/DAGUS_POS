@@ -35,6 +35,9 @@ class SupabaseUsersSyncService {
         SupabaseConfigResolver.resolve(settings) != null
 
     suspend fun pullUsers(settings: StoreSettingsEntity): SupabaseSyncResult = withContext(Dispatchers.IO) {
+        if (SupabaseConfigResolver.disableNetworkForTests) {
+            return@withContext SupabaseSyncResult(synced = false, message = "Modo prueba local")
+        }
         val creds = SupabaseConfigResolver.resolve(settings)
         if (creds == null) {
             return@withContext SupabaseSyncResult(
@@ -99,6 +102,9 @@ class SupabaseUsersSyncService {
 
     suspend fun pushUpsertUser(user: PosUserEntity, settings: StoreSettingsEntity): SupabaseSyncResult =
         withContext(Dispatchers.IO) {
+            if (SupabaseConfigResolver.disableNetworkForTests) {
+                return@withContext SupabaseSyncResult(synced = false, message = "Modo prueba local")
+            }
             val creds = SupabaseConfigResolver.resolve(settings)
                 ?: return@withContext SupabaseSyncResult(synced = false, message = "Guardado localmente (offline)")
             val baseUrl = creds.baseUrl
@@ -136,6 +142,9 @@ class SupabaseUsersSyncService {
 
     suspend fun pushDeleteUser(userUuid: String, settings: StoreSettingsEntity): SupabaseSyncResult =
         withContext(Dispatchers.IO) {
+            if (SupabaseConfigResolver.disableNetworkForTests) {
+                return@withContext SupabaseSyncResult(synced = false, message = "Modo prueba local")
+            }
             val creds = SupabaseConfigResolver.resolve(settings)
                 ?: return@withContext SupabaseSyncResult(synced = false, message = "Eliminado localmente")
             val baseUrl = creds.baseUrl
@@ -166,6 +175,7 @@ class SupabaseUsersSyncService {
         docNumber: String,
         settings: StoreSettingsEntity
     ): CustomerCacheEntity? = withContext(Dispatchers.IO) {
+        if (SupabaseConfigResolver.disableNetworkForTests) return@withContext null
         val creds = SupabaseConfigResolver.resolve(settings) ?: return@withContext null
         val baseUrl = creds.baseUrl
         val anonKey = creds.anonKey
@@ -209,6 +219,7 @@ class SupabaseUsersSyncService {
         customer: CustomerCacheEntity,
         settings: StoreSettingsEntity
     ): Boolean = withContext(Dispatchers.IO) {
+        if (SupabaseConfigResolver.disableNetworkForTests) return@withContext false
         val creds = SupabaseConfigResolver.resolve(settings) ?: return@withContext false
         val baseUrl = creds.baseUrl
         val anonKey = creds.anonKey

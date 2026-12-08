@@ -7,6 +7,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -16,12 +17,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -59,6 +62,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -67,6 +71,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
@@ -77,6 +82,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.dagus.data.model.UserRole
+import com.example.dagus.ui.components.LocalIsSettingsTabActive
+import com.example.dagus.ui.components.LocalTabletSettingsAction
 import com.example.dagus.ui.screens.CatalogScreen
 import com.example.dagus.ui.screens.CustomersScreen
 import com.example.dagus.ui.screens.LoginScreen
@@ -201,8 +208,18 @@ fun DagusPosApp(
         snapshot.alerts.expiringSoonCount
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val isTablet = maxWidth >= 600.dp
         val useSideRail = maxWidth >= 820.dp
+        val tabletSettingsAction: (() -> Unit)? = if (isTablet && authState.isAdmin) {
+            { selectedTab = DagusTab.SETTINGS }
+        } else {
+            null
+        }
 
+        CompositionLocalProvider(
+            LocalTabletSettingsAction provides tabletSettingsAction,
+            LocalIsSettingsTabActive provides (selectedTab == DagusTab.SETTINGS)
+        ) {
         Scaffold(
             modifier = Modifier.fillMaxSize(),
             containerColor = MaterialTheme.colorScheme.background,
@@ -210,38 +227,60 @@ fun DagusPosApp(
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
             bottomBar = {
                 if (!useSideRail) {
-                    NavigationBar(
-                        containerColor = Color.White,
+                    Surface(
+                        color = Color.White,
                         tonalElevation = 4.dp,
-                        windowInsets = WindowInsets.navigationBars
+                        shadowElevation = 6.dp,
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        visibleTabs.forEach { tab ->
-                            val isSelected = selectedTab == tab
-                            NavigationBarItem(
-                                selected = isSelected,
-                                onClick = { selectedTab = tab },
-                                icon = {
-                                    TabIconWithBadge(
-                                        tab = tab,
-                                        selected = isSelected,
-                                        urgentStockAlerts = urgentStockAlerts
-                                    )
-                                },
-                                label = {
-                                    Text(
-                                        text = tab.label,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        style = MaterialTheme.typography.labelSmall
-                                    )
-                                },
-                                colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = DagusNavy,
-                                    selectedTextColor = DagusNavy,
-                                    indicatorColor = DagusSkyLight
-                                ),
-                                modifier = Modifier.testTag("nav_${tab.routeId}")
-                            )
+                        Column(modifier = Modifier.navigationBarsPadding()) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            Row(
+                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(horizontal = 6.dp, vertical = 6.dp)
+                            ) {
+                                visibleTabs.forEach { tab ->
+                                    val isSelected = selectedTab == tab
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        modifier = Modifier
+                                            .widthIn(min = if (isTablet) 96.dp else 66.dp)
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .clickable { selectedTab = tab }
+                                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                                            .testTag("nav_${tab.routeId}")
+                                    ) {
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(14.dp))
+                                                .background(if (isSelected) DagusSkyLight else Color.Transparent)
+                                                .padding(horizontal = 14.dp, vertical = 4.dp)
+                                        ) {
+                                            TabIconWithBadge(
+                                                tab = tab,
+                                                selected = isSelected,
+                                                urgentStockAlerts = urgentStockAlerts,
+                                                tint = if (isSelected) DagusNavy else MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        Text(
+                                            text = tab.label,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                                            ),
+                                            color = if (isSelected) DagusNavy else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -260,13 +299,15 @@ fun DagusPosApp(
                         modifier = Modifier
                             .fillMaxHeight()
                             .statusBarsPadding()
+                            .navigationBarsPadding()
                     ) {
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
                             modifier = Modifier
                                 .weight(1f)
                                 .verticalScroll(rememberScrollState())
+                                .padding(vertical = 4.dp)
                         ) {
                             visibleTabs.forEach { tab ->
                                 val isSelected = selectedTab == tab
@@ -280,7 +321,14 @@ fun DagusPosApp(
                                             urgentStockAlerts = urgentStockAlerts
                                         )
                                     },
-                                    label = { Text(tab.label, style = MaterialTheme.typography.labelSmall) },
+                                    label = {
+                                        Text(
+                                            text = tab.label,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    },
                                     colors = NavigationRailItemDefaults.colors(
                                         selectedIconColor = DagusNavy,
                                         selectedTextColor = DagusNavy,
@@ -292,7 +340,7 @@ fun DagusPosApp(
                         }
 
                         HorizontalDivider(modifier = Modifier.width(56.dp))
-                        Spacer(Modifier.height(6.dp))
+                        Spacer(Modifier.height(4.dp))
 
                         // User info + Logout in side rail
                         if (user != null) {
@@ -426,6 +474,7 @@ fun DagusPosApp(
                 }
             }
         }
+        }
     }
 
     activeReceipt?.let { saleWithItems ->
@@ -447,7 +496,8 @@ fun DagusPosApp(
 private fun TabIconWithBadge(
     tab: DagusTab,
     selected: Boolean,
-    urgentStockAlerts: Int
+    urgentStockAlerts: Int,
+    tint: Color = Color.Unspecified
 ) {
     val icon = if (selected) tab.selectedIcon else tab.unselectedIcon
     if (tab == DagusTab.STOCK && urgentStockAlerts > 0) {
@@ -458,9 +508,17 @@ private fun TabIconWithBadge(
                 }
             }
         ) {
-            Icon(imageVector = icon, contentDescription = tab.label)
+            if (tint == Color.Unspecified) {
+                Icon(imageVector = icon, contentDescription = tab.label)
+            } else {
+                Icon(imageVector = icon, contentDescription = tab.label, tint = tint)
+            }
         }
     } else {
-        Icon(imageVector = icon, contentDescription = tab.label)
+        if (tint == Color.Unspecified) {
+            Icon(imageVector = icon, contentDescription = tab.label)
+        } else {
+            Icon(imageVector = icon, contentDescription = tab.label, tint = tint)
+        }
     }
 }

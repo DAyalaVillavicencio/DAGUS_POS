@@ -90,8 +90,10 @@ import com.example.ui.theme.DagusSkySoft
 import com.example.ui.theme.EmeraldContainer
 import com.example.ui.theme.EmeraldOnContainer
 import com.example.ui.theme.EmeraldPrimary
+import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.RedContainer
 import com.example.ui.theme.RedCritical
+import com.example.ui.theme.RedOnContainer
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -142,10 +144,15 @@ fun SettingsScreen(
     var whatsappApiUrl by remember(settings) { mutableStateOf(settings.whatsappApiUrl) }
     var whatsappApiToken by remember(settings) { mutableStateOf(settings.whatsappApiToken) }
 
-    var supabaseUrl by remember(settings) { mutableStateOf(settings.supabaseUrl) }
-    var supabaseAnonKey by remember(settings) { mutableStateOf(settings.supabaseAnonKey) }
+    var supabaseUrl by remember(settings) {
+        mutableStateOf(SupabaseConfigResolver.defaultDisplayUrl(settings))
+    }
+    var supabaseAnonKey by remember(settings) {
+        mutableStateOf(SupabaseConfigResolver.defaultDisplayAnonKey(settings))
+    }
     var showSupabaseKey by remember { mutableStateOf(false) }
     val hasEnvSupabase = remember { SupabaseConfigResolver.hasEnvCredentials() }
+    val resolvedSupabase = remember(settings) { SupabaseConfigResolver.resolve(settings) }
 
     var sunatEnabled by remember(settings) { mutableStateOf(settings.sunatEnabled) }
     var sunatApiUrl by remember(settings) { mutableStateOf(settings.sunatApiUrl) }
@@ -448,24 +455,55 @@ fun SettingsScreen(
                     }
 
                     val cloudCaption = when {
+                        resolvedSupabase?.fromDefaultFallback == true ->
+                            "Credenciales de Supabase precargadas por defecto (respaldo activo para APK). Sincronizando las 7 tablas y bucket productos-imagenes. Puedes sobrescribirlas abajo si deseas."
+                        hasEnvSupabase && settings.supabaseUrl.isBlank() ->
+                            "Credenciales Supabase activas desde Secrets (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY). Puedes sobrescribirlas abajo si deseas."
                         supabaseUrl.isNotBlank() && supabaseAnonKey.isNotBlank() ->
                             "Sincronizando en tiempo real: usuarios_pos, categorias, subcategorias, productos, lotes_stock, clientes, ventas y bucket productos-imagenes."
-                        hasEnvSupabase ->
-                            "Credenciales Supabase activas desde Secrets (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY). Puedes sobrescribirlas abajo si deseas."
                         else ->
-                            "Pega la URL y Anon Key de tu proyecto Supabase (o configúralas en Secrets) para sincronizar Web y Android en tiempo real. Si se va el internet, tus datos siguen operando localmente."
+                            "Pega la URL y Anon Key de tu proyecto Supabase para sincronizar Web y Android en tiempo real. Si se va el internet, tus datos siguen operando localmente."
                     }
                     Text(
                         text = cloudCaption,
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (supabaseUrl.isNotBlank() || hasEnvSupabase) EmeraldPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (resolvedSupabase != null) EmeraldPrimary else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     cloudSyncState.lastSyncMessage?.let { msg ->
                         Text(
                             text = "Último estado: $msg",
                             style = MaterialTheme.typography.labelSmall,
-                            color = DagusNavy
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (cloudSyncState.lastErrorDetail.isNullOrBlank()) DagusNavy else RedCritical,
+                            modifier = Modifier.testTag("supabase_last_status_text")
                         )
+                    }
+                    cloudSyncState.lastErrorDetail?.takeIf { it.isNotBlank() }?.let { detail ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = RedContainer,
+                            border = BorderStroke(1.dp, RedCritical.copy(alpha = 0.35f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("supabase_error_detail")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "Diagnóstico Supabase (HTTP / SQL / Red):",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = RedOnContainer
+                                )
+                                Text(
+                                    text = detail,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono),
+                                    color = RedOnContainer
+                                )
+                            }
+                        }
                     }
 
                     OutlinedTextField(

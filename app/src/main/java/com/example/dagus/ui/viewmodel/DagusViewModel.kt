@@ -81,7 +81,8 @@ data class CloudSyncUiState(
     val isOnline: Boolean = true,
     val realtimeState: RealtimeConnectionState = RealtimeConnectionState.DISCONNECTED,
     val pendingOpsCount: Int = 0,
-    val lastSyncMessage: String? = null
+    val lastSyncMessage: String? = null,
+    val lastErrorDetail: String? = null
 )
 
 data class PosCartUiState(
@@ -310,7 +311,8 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
                     isConfigured = configured,
                     isSyncing = false,
                     pendingOpsCount = res.pendingRemaining,
-                    lastSyncMessage = res.message
+                    lastSyncMessage = res.message,
+                    lastErrorDetail = res.errorDetail
                 )
             }
             if (configured) {
@@ -327,17 +329,19 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
     fun saveCloudSyncAndSyncNow(supabaseUrl: String, supabaseAnonKey: String) {
         if (!requireAdmin("configurar la sincronización en la nube")) return
         viewModelScope.launch {
+            val rawUrl = supabaseUrl.trim()
+            val normalizedUrl = if (rawUrl.isEmpty()) "" else (SupabaseConfigResolver.validateHttpsPublicUrl(rawUrl) ?: rawUrl)
             val updated = withContext(Dispatchers.IO) {
                 val current = database.dagusDao().getSettings() ?: snapshot.value.settings
                 val next = current.copy(
-                    supabaseUrl = supabaseUrl.trim(),
+                    supabaseUrl = normalizedUrl,
                     supabaseAnonKey = supabaseAnonKey.trim()
                 )
                 storage.saveSettings(next)
                 next
             }
             val configured = SupabaseConfigResolver.resolve(updated) != null
-            _cloudSyncState.update { it.copy(isConfigured = configured) }
+            _cloudSyncState.update { it.copy(isConfigured = configured, lastErrorDetail = null) }
             if (configured) {
                 realtimeClient.connect(updated)
                 syncCloudNow(silent = false)
@@ -388,6 +392,9 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                     showToast("Bienvenido, ${user.displayName}")
+                    if (!_cloudSyncState.value.isSyncing) {
+                        syncCloudNow(silent = true)
+                    }
                 }.onFailure { err ->
                     _authState.update {
                         it.copy(

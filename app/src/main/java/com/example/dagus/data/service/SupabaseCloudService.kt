@@ -33,24 +33,47 @@ import java.util.concurrent.TimeUnit
 data class SupabaseCredentials(
     val baseUrl: String,
     val anonKey: String,
-    val fromEnvSecrets: Boolean
+    val fromEnvSecrets: Boolean,
+    val fromDefaultFallback: Boolean = false
 )
 
 data class FullCloudSyncResult(
     val synced: Boolean,
     val message: String,
-    val pendingRemaining: Int = 0
+    val pendingRemaining: Int = 0,
+    val errorDetail: String? = null
+)
+
+private data class TableFetchResult(
+    val rows: JSONArray?,
+    val httpCode: Int? = null,
+    val errorDetail: String? = null
+)
+
+private data class MutationResult(
+    val ok: Boolean,
+    val httpCode: Int? = null,
+    val errorDetail: String? = null
 )
 
 /**
  * Resolves effective Supabase project URL and Anon Key from:
  * 1) Runtime Settings override (Configuración -> Sincronización Nube) if entered in APK, or
- * 2) BuildConfig env secrets (`VITE_SUPABASE_URL` / `VITE_SUPABASE_ANON_KEY`).
+ * 2) BuildConfig env secrets (`VITE_SUPABASE_URL` / `VITE_SUPABASE_ANON_KEY`), or
+ * 3) Built-in default project fallback (so APKs built in GitHub Actions sync out-of-the-box).
  * Always enforces HTTPS on public hosts to prevent SSRF or cleartext leakage.
  */
 object SupabaseConfigResolver {
     private const val PLACEHOLDER_URL = "MY_SUPABASE_URL"
     private const val PLACEHOLDER_KEY = "MY_SUPABASE_ANON_KEY"
+    private val TRAILING_SERVICE_PATH_REGEX = Regex("/(rest|storage|realtime|auth)/v1/?$", RegexOption.IGNORE_CASE)
+
+    const val DEFAULT_SUPABASE_URL = "https://dgpykwgblhrfavzdfswa.supabase.co"
+    const val DEFAULT_SUPABASE_ANON_KEY =
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRncHlrd2dibGhyZmF2emRmc3dhIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTY1Mjc5MjMsImV4cCI6MjExMjEwMzkyM30.P0wv-RYuhVh1mHunMYuM0dT_7D3qepxMOesPr6TCArY"
+
+    @Volatile
+    internal var disableNetworkForTests: Boolean = false
 
     fun validateHttpsPublicUrl(rawUrl: String): String? {
         val trimmed = rawUrl.trim().trimEnd('/')
@@ -69,7 +92,11 @@ object SupabaseConfigResolver {
         ) {
             return null
         }
-        return trimmed
+        val portSuffix = if (parsed.port != 443) ":${parsed.port}" else ""
+        val normalizedPath = parsed.encodedPath
+            .replace(TRAILING_SERVICE_PATH_REGEX, "")
+            .trimEnd('/')
+        return "https://${parsed.host}$portSuffix$normalizedPath"
     }
 
     fun hasEnvCredentials(): Boolean {
@@ -82,12 +109,37 @@ object SupabaseConfigResolver {
             envKey != PLACEHOLDER_KEY
     }
 
+    fun defaultDisplayUrl(settings: StoreSettingsEntity): String {
+        val runtimeUrl = settings.supabaseUrl.trim()
+        if (runtimeUrl.isNotEmpty()) {
+            return validateHttpsPublicUrl(runtimeUrl) ?: runtimeUrl
+        }
+        val envUrl = BuildConfig.VITE_SUPABASE_URL.trim()
+        if (envUrl.isNotEmpty() && envUrl != PLACEHOLDER_URL) {
+            validateHttpsPublicUrl(envUrl)?.let { return it }
+        }
+        return DEFAULT_SUPABASE_URL
+    }
+
+    fun defaultDisplayAnonKey(settings: StoreSettingsEntity): String {
+        val runtimeKey = settings.supabaseAnonKey.trim()
+        if (runtimeKey.isNotEmpty()) return runtimeKey
+        val envKey = BuildConfig.VITE_SUPABASE_ANON_KEY.trim()
+        if (envKey.isNotEmpty() && envKey != PLACEHOLDER_KEY) return envKey
+        return DEFAULT_SUPABASE_ANON_KEY
+    }
+
     fun resolve(settings: StoreSettingsEntity): SupabaseCredentials? {
         val runtimeUrl = settings.supabaseUrl.trim()
         val runtimeKey = settings.supabaseAnonKey.trim()
         if (runtimeUrl.isNotEmpty() && runtimeKey.isNotEmpty()) {
             val valid = validateHttpsPublicUrl(runtimeUrl) ?: return null
-            return SupabaseCredentials(baseUrl = valid, anonKey = runtimeKey, fromEnvSecrets = false)
+            return SupabaseCredentials(
+                baseUrl = valid,
+                anonKey = runtimeKey,
+                fromEnvSecrets = false,
+                fromDefaultFallback = false
+            )
         }
 
         val envUrl = BuildConfig.VITE_SUPABASE_URL.trim()
@@ -98,10 +150,24 @@ object SupabaseConfigResolver {
             envKey.isNotEmpty() &&
             envKey != PLACEHOLDER_KEY
         ) {
-            val valid = validateHttpsPublicUrl(envUrl) ?: return null
-            return SupabaseCredentials(baseUrl = valid, anonKey = envKey, fromEnvSecrets = true)
+            val valid = validateHttpsPublicUrl(envUrl)
+            if (valid != null) {
+                return SupabaseCredentials(
+                    baseUrl = valid,
+                    anonKey = envKey,
+                    fromEnvSecrets = true,
+                    fromDefaultFallback = false
+                )
+            }
         }
-        return null
+
+        val defaultValid = validateHttpsPublicUrl(DEFAULT_SUPABASE_URL) ?: return null
+        return SupabaseCredentials(
+            baseUrl = defaultValid,
+            anonKey = DEFAULT_SUPABASE_ANON_KEY,
+            fromEnvSecrets = false,
+            fromDefaultFallback = true
+        )
     }
 }
 
@@ -368,13 +434,42 @@ class SupabaseCloudService {
 
     // --- Generic PostgREST Upsert / Delete / Select ---
 
-    suspend fun upsertRecord(
+    internal fun formatSupabaseHttpError(table: String, httpCode: Int, rawBody: String): String {
+        val cleaned = rawBody.trim()
+        if (cleaned.isEmpty()) {
+            return "Tabla '$table' — HTTP $httpCode (respuesta vacía de Supabase)"
+        }
+        val parsedSummary = runCatching {
+            val obj = JSONObject(cleaned)
+            val code = obj.optString("code").trim()
+            val message = obj.optString("message").trim()
+                .ifEmpty { obj.optString("error_description").trim() }
+                .ifEmpty { obj.optString("error").trim() }
+            val details = obj.optString("details").trim().takeUnless { it.equals("null", true) }.orEmpty()
+            val hint = obj.optString("hint").trim().takeUnless { it.equals("null", true) }.orEmpty()
+            buildList {
+                if (code.isNotEmpty()) add("[$code]")
+                if (message.isNotEmpty()) add(message)
+                if (details.isNotEmpty()) add("Detalle: $details")
+                if (hint.isNotEmpty()) add("Sugerencia: $hint")
+            }.joinToString(" · ")
+        }.getOrNull().orEmpty()
+
+        val summary = if (parsedSummary.isNotEmpty()) parsedSummary else cleaned.take(260)
+        return "Tabla '$table' — HTTP $httpCode: $summary"
+    }
+
+    private suspend fun upsertRecordDetailed(
         table: String,
         onConflictColumn: String,
         payloadJson: String,
         settings: StoreSettingsEntity
-    ): Boolean = withContext(Dispatchers.IO) {
-        val creds = SupabaseConfigResolver.resolve(settings) ?: return@withContext false
+    ): MutationResult = withContext(Dispatchers.IO) {
+        if (SupabaseConfigResolver.disableNetworkForTests) {
+            return@withContext MutationResult(ok = false, errorDetail = "Red deshabilitada en pruebas")
+        }
+        val creds = SupabaseConfigResolver.resolve(settings)
+            ?: return@withContext MutationResult(ok = false, errorDetail = "Credenciales de Supabase no válidas")
         try {
             val encodedConflict = URLEncoder.encode(onConflictColumn, "UTF-8")
             val req = Request.Builder()
@@ -384,11 +479,32 @@ class SupabaseCloudService {
                 .addHeader("Prefer", "resolution=merge-duplicates,return=minimal")
                 .post(payloadJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
-            client.newCall(req).execute().use { it.isSuccessful }
-        } catch (_: Exception) {
-            false
+            client.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    MutationResult(ok = true, httpCode = resp.code)
+                } else {
+                    val body = resp.body?.string().orEmpty()
+                    MutationResult(
+                        ok = false,
+                        httpCode = resp.code,
+                        errorDetail = formatSupabaseHttpError(table, resp.code, body)
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            MutationResult(
+                ok = false,
+                errorDetail = "Tabla '$table' — Error de red (${e.javaClass.simpleName}): ${e.localizedMessage ?: "sin conexión"}"
+            )
         }
     }
+
+    suspend fun upsertRecord(
+        table: String,
+        onConflictColumn: String,
+        payloadJson: String,
+        settings: StoreSettingsEntity
+    ): Boolean = upsertRecordDetailed(table, onConflictColumn, payloadJson, settings).ok
 
     suspend fun deleteRecord(
         table: String,
@@ -396,6 +512,7 @@ class SupabaseCloudService {
         keyValue: String,
         settings: StoreSettingsEntity
     ): Boolean = withContext(Dispatchers.IO) {
+        if (SupabaseConfigResolver.disableNetworkForTests) return@withContext false
         val creds = SupabaseConfigResolver.resolve(settings) ?: return@withContext false
         try {
             val encodedVal = URLEncoder.encode(keyValue, "UTF-8")
@@ -411,11 +528,14 @@ class SupabaseCloudService {
         }
     }
 
-    private fun fetchTable(
+    private fun fetchTableDetailed(
         creds: SupabaseCredentials,
         table: String,
         query: String = "select=*"
-    ): JSONArray? {
+    ): TableFetchResult {
+        if (SupabaseConfigResolver.disableNetworkForTests) {
+            return TableFetchResult(rows = null, errorDetail = "Red deshabilitada en pruebas")
+        }
         return try {
             val req = Request.Builder()
                 .url("${creds.baseUrl}/rest/v1/$table?$query")
@@ -425,11 +545,21 @@ class SupabaseCloudService {
                 .get()
                 .build()
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
-                JSONArray(resp.body?.string().orEmpty())
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return TableFetchResult(
+                        rows = null,
+                        httpCode = resp.code,
+                        errorDetail = formatSupabaseHttpError(table, resp.code, body)
+                    )
+                }
+                TableFetchResult(rows = JSONArray(body), httpCode = resp.code)
             }
-        } catch (_: Exception) {
-            null
+        } catch (e: Exception) {
+            TableFetchResult(
+                rows = null,
+                errorDetail = "Tabla '$table' — Error de red (${e.javaClass.simpleName}): ${e.localizedMessage ?: "sin conexión"}"
+            )
         }
     }
 
@@ -509,23 +639,36 @@ class SupabaseCloudService {
 
     suspend fun fullSync(dao: DagusDao, settings: StoreSettingsEntity): FullCloudSyncResult =
         withContext(Dispatchers.IO) {
+            if (SupabaseConfigResolver.disableNetworkForTests) {
+                return@withContext FullCloudSyncResult(
+                    synced = false,
+                    message = "Modo prueba local",
+                    pendingRemaining = dao.getPendingSyncOps().size
+                )
+            }
             val creds = SupabaseConfigResolver.resolve(settings)
                 ?: return@withContext FullCloudSyncResult(
                     synced = false,
-                    message = "Modo offline local (configura Supabase para sincronizar con Web)",
-                    pendingRemaining = dao.getPendingSyncOps().size
+                    message = "URL de Supabase inválida (debe iniciar con https:// y ser un dominio público)",
+                    pendingRemaining = dao.getPendingSyncOps().size,
+                    errorDetail = "Verifica VITE_SUPABASE_URL y VITE_SUPABASE_ANON_KEY en Configuración."
                 )
 
             try {
+                val errorDetails = mutableListOf<String>()
+
                 // 1. Flush offline pending operations first
                 val pendingAfterFlush = flushPendingOps(dao, settings)
 
                 // 2. Sync categorias
-                val remoteCats = fetchTable(creds, TABLE_CATEGORIES, "select=*&order=id.asc")
+                val catsFetch = fetchTableDetailed(creds, TABLE_CATEGORIES, "select=*&order=id.asc")
+                val remoteCats = catsFetch.rows
                     ?: return@withContext FullCloudSyncResult(
                         synced = false,
-                        message = "No se pudo conectar a Supabase (verifica URL, Anon Key y tablas SQL)",
-                        pendingRemaining = pendingAfterFlush
+                        message = "Error al conectar con Supabase${catsFetch.httpCode?.let { " (HTTP $it)" } ?: ""}",
+                        pendingRemaining = pendingAfterFlush,
+                        errorDetail = catsFetch.errorDetail
+                            ?: "No se pudo consultar la tabla '$TABLE_CATEGORIES' en ${creds.baseUrl}"
                     )
                 val localCats = dao.getAllCategories()
                 val remoteCatIds = mutableSetOf<Long>()
@@ -544,11 +687,14 @@ class SupabaseCloudService {
                     }
                 }
                 localCats.filter { it.id !in remoteCatIds }.forEach { cat ->
-                    upsertRecord(TABLE_CATEGORIES, "id", categoryToJson(cat).toString(), settings)
+                    val res = upsertRecordDetailed(TABLE_CATEGORIES, "id", categoryToJson(cat).toString(), settings)
+                    if (!res.ok && res.errorDetail != null) errorDetails.add(res.errorDetail)
                 }
 
                 // 3. Sync subcategorias
-                val remoteSubs = fetchTable(creds, TABLE_SUBCATEGORIES, "select=*&order=id.asc")
+                val subsFetch = fetchTableDetailed(creds, TABLE_SUBCATEGORIES, "select=*&order=id.asc")
+                if (subsFetch.errorDetail != null) errorDetails.add(subsFetch.errorDetail)
+                val remoteSubs = subsFetch.rows
                 val localSubs = dao.getAllSubcategories()
                 val remoteSubIds = mutableSetOf<Long>()
                 if (remoteSubs != null) {
@@ -565,11 +711,14 @@ class SupabaseCloudService {
                     }
                 }
                 localSubs.filter { it.id !in remoteSubIds }.forEach { sub ->
-                    upsertRecord(TABLE_SUBCATEGORIES, "id", subcategoryToJson(sub).toString(), settings)
+                    val res = upsertRecordDetailed(TABLE_SUBCATEGORIES, "id", subcategoryToJson(sub).toString(), settings)
+                    if (!res.ok && res.errorDetail != null) errorDetails.add(res.errorDetail)
                 }
 
                 // 4. Sync productos (including variants JSONB)
-                val remoteProds = fetchTable(creds, TABLE_PRODUCTS, "select=*&order=id.asc")
+                val prodsFetch = fetchTableDetailed(creds, TABLE_PRODUCTS, "select=*&order=id.asc")
+                if (prodsFetch.errorDetail != null) errorDetails.add(prodsFetch.errorDetail)
+                val remoteProds = prodsFetch.rows
                 val localProds = dao.getAllProducts()
                 val remoteProdIds = mutableSetOf<Long>()
                 if (remoteProds != null) {
@@ -648,11 +797,14 @@ class SupabaseCloudService {
                 }
                 localProds.filter { it.id !in remoteProdIds }.forEach { prod ->
                     val variants = dao.getVariantsForProduct(prod.id)
-                    upsertRecord(TABLE_PRODUCTS, "id", productToJson(prod, variants).toString(), settings)
+                    val res = upsertRecordDetailed(TABLE_PRODUCTS, "id", productToJson(prod, variants).toString(), settings)
+                    if (!res.ok && res.errorDetail != null) errorDetails.add(res.errorDetail)
                 }
 
                 // 5. Sync lotes_stock
-                val remoteBatches = fetchTable(creds, TABLE_STOCK_BATCHES, "select=*&order=id.asc")
+                val batchesFetch = fetchTableDetailed(creds, TABLE_STOCK_BATCHES, "select=*&order=id.asc")
+                if (batchesFetch.errorDetail != null) errorDetails.add(batchesFetch.errorDetail)
+                val remoteBatches = batchesFetch.rows
                 val localBatches = dao.getAllStockBatches()
                 val remoteBatchIds = mutableSetOf<Long>()
                 if (remoteBatches != null) {
@@ -678,11 +830,14 @@ class SupabaseCloudService {
                     }
                 }
                 localBatches.filter { it.id !in remoteBatchIds }.forEach { batch ->
-                    upsertRecord(TABLE_STOCK_BATCHES, "id", batchToJson(batch).toString(), settings)
+                    val res = upsertRecordDetailed(TABLE_STOCK_BATCHES, "id", batchToJson(batch).toString(), settings)
+                    if (!res.ok && res.errorDetail != null) errorDetails.add(res.errorDetail)
                 }
 
                 // 6. Sync clientes
-                val remoteClients = fetchTable(creds, TABLE_CUSTOMERS, "select=*&order=updated_at.desc&limit=500")
+                val clientsFetch = fetchTableDetailed(creds, TABLE_CUSTOMERS, "select=*&order=updated_at.desc&limit=500")
+                if (clientsFetch.errorDetail != null) errorDetails.add(clientsFetch.errorDetail)
+                val remoteClients = clientsFetch.rows
                 val localClients = dao.getAllCustomers()
                 val remoteClientDocs = mutableSetOf<String>()
                 if (remoteClients != null) {
@@ -712,11 +867,14 @@ class SupabaseCloudService {
                     }
                 }
                 localClients.filter { it.docNumber !in remoteClientDocs }.forEach { client ->
-                    upsertRecord(TABLE_CUSTOMERS, "doc_number", customerToJson(client).toString(), settings)
+                    val res = upsertRecordDetailed(TABLE_CUSTOMERS, "doc_number", customerToJson(client).toString(), settings)
+                    if (!res.ok && res.errorDetail != null) errorDetails.add(res.errorDetail)
                 }
 
                 // 7. Sync ventas (including items JSONB & NV01/B001/F001/COT1/T001 correlatives)
-                val remoteSales = fetchTable(creds, TABLE_SALES, "select=*&order=created_at.desc&limit=300")
+                val salesFetch = fetchTableDetailed(creds, TABLE_SALES, "select=*&order=created_at.desc&limit=300")
+                if (salesFetch.errorDetail != null) errorDetails.add(salesFetch.errorDetail)
+                val remoteSales = salesFetch.rows
                 val localSales = dao.getAllSales()
                 val remoteSaleNumbers = mutableSetOf<String>()
                 var maxInternalCorrelative = settings.nextInternalCorrelative - 1
@@ -814,7 +972,8 @@ class SupabaseCloudService {
                 }
                 localSales.filter { it.fullNumber !in remoteSaleNumbers }.forEach { sale ->
                     val items = dao.getSaleItemsForSale(sale.id)
-                    upsertRecord(TABLE_SALES, "full_number", saleToJson(sale, items).toString(), settings)
+                    val res = upsertRecordDetailed(TABLE_SALES, "full_number", saleToJson(sale, items).toString(), settings)
+                    if (!res.ok && res.errorDetail != null) errorDetails.add(res.errorDetail)
                 }
 
                 // Keep correlatives & Store Logo synchronized across Web and Android
@@ -850,20 +1009,23 @@ class SupabaseCloudService {
                 }
 
                 val remaining = dao.getPendingSyncOps().size
+                val aggregatedError = errorDetails.distinct().take(4).joinToString("\n").ifBlank { null }
                 FullCloudSyncResult(
-                    synced = true,
-                    message = if (remaining == 0) {
-                        "Sincronizado en la nube con Supabase"
-                    } else {
-                        "Sincronizado parcialmente ($remaining cambios pendientes)"
+                    synced = aggregatedError == null,
+                    message = when {
+                        aggregatedError != null -> "Sincronizado con advertencias (${errorDetails.distinct().size} error(es) en Supabase)"
+                        remaining == 0 -> "Sincronizado en la nube con Supabase"
+                        else -> "Sincronizado parcialmente ($remaining cambios pendientes)"
                     },
-                    pendingRemaining = remaining
+                    pendingRemaining = remaining,
+                    errorDetail = aggregatedError
                 )
             } catch (e: Exception) {
                 FullCloudSyncResult(
                     synced = false,
                     message = "Modo offline (${e.localizedMessage ?: "sin conexión"}) — cambios guardados localmente",
-                    pendingRemaining = dao.getPendingSyncOps().size
+                    pendingRemaining = dao.getPendingSyncOps().size,
+                    errorDetail = "Error de red (${e.javaClass.simpleName}): ${e.localizedMessage ?: "No se pudo conectar a ${creds.baseUrl}"}"
                 )
             }
         }

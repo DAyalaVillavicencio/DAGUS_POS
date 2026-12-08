@@ -24,6 +24,7 @@ import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.LocalDrink
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.ShoppingBasket
 import androidx.compose.material.icons.rounded.Storefront
 import androidx.compose.material3.Icon
@@ -31,6 +32,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -66,6 +68,9 @@ import com.example.ui.theme.RedCritical
 import com.example.ui.theme.RedOnContainer
 import java.io.File
 
+val LocalTabletSettingsAction = staticCompositionLocalOf<(() -> Unit)?> { null }
+val LocalIsSettingsTabActive = staticCompositionLocalOf { false }
+
 @Composable
 fun DagusGradientHeader(
     title: String,
@@ -76,6 +81,8 @@ fun DagusGradientHeader(
     onLogout: (() -> Unit)? = null,
     trailingContent: @Composable (() -> Unit)? = null
 ) {
+    val tabletSettingsAction = LocalTabletSettingsAction.current
+    val isSettingsActive = LocalIsSettingsTabActive.current
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -125,29 +132,61 @@ fun DagusGradientHeader(
                     }
                 }
                 Spacer(Modifier.width(8.dp))
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = Color.White.copy(alpha = 0.18f),
-                    modifier = Modifier
-                        .clickable(onClick = onLogout)
-                        .testTag("header_logout_button")
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    if (tabletSettingsAction != null) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (isSettingsActive) EmeraldPrimary else Color.White.copy(alpha = 0.22f),
+                            modifier = Modifier
+                                .clickable(onClick = tabletSettingsAction)
+                                .testTag("tablet_topbar_settings_button")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Settings,
+                                    contentDescription = "Ajustes",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = "Ajustes",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = Color.White
+                                )
+                            }
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = Color.White.copy(alpha = 0.18f),
+                        modifier = Modifier
+                            .clickable(onClick = onLogout)
+                            .testTag("header_logout_button")
                     ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.Logout,
-                            contentDescription = "Cerrar sesión",
-                            tint = Color.White,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            text = "Cerrar Sesión",
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                            color = Color.White
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.Logout,
+                                contentDescription = "Cerrar sesión",
+                                tint = Color.White,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = "Cerrar Sesión",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = Color.White
+                            )
+                        }
                     }
                 }
             }

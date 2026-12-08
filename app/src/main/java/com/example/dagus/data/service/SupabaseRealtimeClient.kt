@@ -54,6 +54,10 @@ class SupabaseRealtimeClient(
     private var reconnectAttempt = 0
 
     fun connect(settings: StoreSettingsEntity) {
+        if (SupabaseConfigResolver.disableNetworkForTests) {
+            disconnect()
+            return
+        }
         val creds = SupabaseConfigResolver.resolve(settings)
         if (creds == null) {
             disconnect()

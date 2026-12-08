@@ -42,12 +42,14 @@ import com.example.dagus.data.service.SupabaseRealtimeClient
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
+import org.junit.AfterClass
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.BeforeClass
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -59,6 +61,20 @@ import java.io.ByteArrayOutputStream
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w1280dp-h800dp-land-xhdpi")
 class ExampleRobolectricTest {
+
+    companion object {
+        @JvmStatic
+        @BeforeClass
+        fun disableLiveNetwork() {
+            SupabaseConfigResolver.disableNetworkForTests = true
+        }
+
+        @JvmStatic
+        @AfterClass
+        fun restoreLiveNetwork() {
+            SupabaseConfigResolver.disableNetworkForTests = false
+        }
+    }
 
     @get:Rule
     val composeTestRule = createAndroidComposeRule<MainActivity>()
@@ -119,6 +135,14 @@ class ExampleRobolectricTest {
         assertTrue(composeTestRule.onAllNodesWithTag("customers_search_input").fetchSemanticsNodes().isNotEmpty())
         assertTrue(composeTestRule.onAllNodesWithTag("new_customer_button").fetchSemanticsNodes().isNotEmpty())
 
+        // Tablet direct top-bar Settings gear button is visible and opens Settings cleanly
+        assertTrue(composeTestRule.onAllNodesWithTag("tablet_topbar_settings_button").fetchSemanticsNodes().isNotEmpty())
+        composeTestRule.onNodeWithTag("tablet_topbar_settings_button").performClick()
+        composeTestRule.waitForIdle()
+        assertTrue(composeTestRule.onAllNodesWithTag("settings_tab_users").fetchSemanticsNodes().isNotEmpty())
+
+        composeTestRule.onNodeWithTag("rail_pos_screen").performClick()
+        composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("rail_settings_screen").performClick()
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("settings_tab_users").performClick()
@@ -227,6 +251,29 @@ class ExampleRobolectricTest {
         assertEquals("phx_join", joinJson.getString("event"))
         val changes = joinJson.getJSONObject("payload").getJSONObject("config").getJSONArray("postgres_changes")
         assertEquals(7, changes.length())
+
+        // Normalize accidental /rest/v1/ suffix & verify default fallback credentials + HTTP/SQL error formatting
+        assertEquals(
+            "https://dgpykwgblhrfavzdfswa.supabase.co",
+            SupabaseConfigResolver.validateHttpsPublicUrl("https://dgpykwgblhrfavzdfswa.supabase.co/rest/v1/")
+        )
+        val blankSettings = StoreSettingsEntity(supabaseUrl = "", supabaseAnonKey = "")
+        val resolvedDefault = SupabaseConfigResolver.resolve(blankSettings)
+        assertNotNull(resolvedDefault)
+        assertEquals("https://dgpykwgblhrfavzdfswa.supabase.co", resolvedDefault!!.baseUrl)
+        assertTrue(resolvedDefault.anonKey.startsWith("eyJ"))
+        assertEquals("https://dgpykwgblhrfavzdfswa.supabase.co", SupabaseConfigResolver.defaultDisplayUrl(blankSettings))
+        assertTrue(SupabaseConfigResolver.defaultDisplayAnonKey(blankSettings).startsWith("eyJ"))
+
+        val errFormatted = cloud.formatSupabaseHttpError(
+            table = "ventas",
+            httpCode = 401,
+            rawBody = """{"code":"PGRST301","message":"JWT expired","hint":"Re-check anon key"}"""
+        )
+        assertTrue(errFormatted.contains("ventas"))
+        assertTrue(errFormatted.contains("HTTP 401"))
+        assertTrue(errFormatted.contains("PGRST301"))
+        assertTrue(errFormatted.contains("JWT expired"))
     }
 
     @Test
