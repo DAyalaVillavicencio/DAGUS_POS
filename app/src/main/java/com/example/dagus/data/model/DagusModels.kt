@@ -1,6 +1,7 @@
 package com.example.dagus.data.model
 
 import com.example.dagus.data.local.CategoryEntity
+import com.example.dagus.data.local.CustomerCacheEntity
 import com.example.dagus.data.local.PosUserEntity
 import com.example.dagus.data.local.ProductEntity
 import com.example.dagus.data.local.ProductVariantEntity
@@ -20,25 +21,64 @@ data class SunatUnit(
 )
 
 object SunatUnits {
+    val VALID_SUNAT_CATALOG_03_CODES: Set<String> = setOf(
+        "NIU", "ZZ", "KGM", "GRM", "LTR", "MLT", "MTR",
+        "BX", "BG", "PK", "DZN", "SET", "GLL", "TNE"
+    )
+
     val all: List<SunatUnit> = listOf(
-        SunatUnit("NIU", "Unidad", "und"),
-        SunatUnit("ZZ", "Servicio", "serv"),
+        SunatUnit("NIU", "Unidad (Bienes)", "und"),
         SunatUnit("KGM", "Kilogramo", "kg"),
-        SunatUnit("ARR", "Arroba", "arr"),
         SunatUnit("LTR", "Litro", "L"),
-        SunatUnit("SA", "Saco", "saco"),
-        SunatUnit("BG", "Bolsa", "bolsa"),
-        SunatUnit("GLL", "Galón", "gal"),
         SunatUnit("BX", "Caja", "caja"),
-        SunatUnit("DYP", "Display", "disp"),
-        SunatUnit("TIRA", "Tira", "tira"),
         SunatUnit("PK", "Paquete", "paq"),
-        SunatUnit("DZN", "Docena", "doc")
+        SunatUnit("BG", "Bolsa", "bolsa"),
+        SunatUnit("DZN", "Docena", "doc"),
+        SunatUnit("ZZ", "Servicio", "serv"),
+        SunatUnit("GRM", "Gramo", "g"),
+        SunatUnit("MLT", "Mililitro", "ml"),
+        SunatUnit("MTR", "Metro", "m"),
+        SunatUnit("GLL", "Galón", "gal"),
+        SunatUnit("SET", "Juego / Set", "set"),
+        SunatUnit("TNE", "Tonelada", "t")
+    )
+
+    private val legacyDisplayLabels: Map<String, SunatUnit> = mapOf(
+        "ARR" to SunatUnit("ARR", "Arroba", "arr"),
+        "SA" to SunatUnit("SA", "Saco", "saco"),
+        "DYP" to SunatUnit("DYP", "Display", "disp"),
+        "TIRA" to SunatUnit("TIRA", "Tira", "tira")
     )
 
     fun byCode(code: String): SunatUnit =
         all.firstOrNull { it.code.equals(code, ignoreCase = true) }
+            ?: legacyDisplayLabels[code.trim().uppercase(Locale.ROOT)]
             ?: SunatUnit(code, code, code.lowercase(Locale.ROOT))
+
+    fun normalizeSunatUnitCode(rawUnit: String?, isService: Boolean = false): String {
+        if (isService) return "ZZ"
+        val clean = rawUnit?.trim()?.uppercase(Locale.ROOT).orEmpty()
+        if (clean.isEmpty()) return "NIU"
+        if (clean in VALID_SUNAT_CATALOG_03_CODES) return clean
+        return when (clean) {
+            "UND", "UN", "UNID", "UNIDAD", "UNIDADES", "PZA", "PIEZA", "PIEZAS" -> "NIU"
+            "KG", "KILO", "KILOS", "KILOGRAMO", "KILOGRAMOS" -> "KGM"
+            "GR", "G", "GRAMO", "GRAMOS" -> "GRM"
+            "L", "LT", "LTS", "LITRO", "LITROS" -> "LTR"
+            "ML", "MILILITRO", "MILILITROS" -> "MLT"
+            "M", "MT", "MTS", "METRO", "METROS" -> "MTR"
+            "CAJA", "CAJAS" -> "BX"
+            "BOLSA", "BOLSAS", "PAQ", "PAQUETE", "PAQUETES" -> "PK"
+            "SACO", "SACOS" -> "BG"
+            "GALON", "GALÓN", "GALONES" -> "GLL"
+            "DOC", "DOCENA", "DOCENAS" -> "DZN"
+            "JUEGO", "JUEGOS" -> "SET"
+            "TON", "TONELADA", "TONELADAS" -> "TNE"
+            "SERV", "SERVICIO", "SERVICIOS" -> "ZZ"
+            "ARR", "ARROBA", "ARROBAS", "SA", "DYP", "DISPLAY", "TIRA", "TIRAS" -> "NIU"
+            else -> "NIU"
+        }
+    }
 }
 
 enum class TaxAffectation(val label: String, val shortLabel: String) {
@@ -466,7 +506,8 @@ data class PosDashboardSnapshot(
     val products: List<ProductWithDetails>,
     val sales: List<SaleWithItems>,
     val alerts: StockAlertSummary,
-    val users: List<PosUserEntity> = emptyList()
+    val users: List<PosUserEntity> = emptyList(),
+    val customers: List<CustomerCacheEntity> = emptyList()
 )
 
 private val moneySymbols = DecimalFormatSymbols(Locale.US)

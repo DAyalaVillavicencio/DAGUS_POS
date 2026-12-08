@@ -393,6 +393,7 @@ fun PosScreen(
                         PosCartPanel(
                             cartState = cartState,
                             settings = snapshot.settings,
+                            registeredCustomers = snapshot.customers,
                             onStepQty = viewModel::stepCartItemQuantity,
                             onSetQty = viewModel::updateCartItemQuantity,
                             onSetPrice = viewModel::updateCartItemUnitPrice,
@@ -407,6 +408,8 @@ fun PosScreen(
                             onDocTypeChange = viewModel::updateCustomerDocType,
                             onDocNumberChange = viewModel::updateCustomerDocNumber,
                             onLookupCustomer = { force -> viewModel.lookupCustomerApi(force) },
+                            onSelectRegisteredCustomer = viewModel::selectCustomerForPos,
+                            onClearCustomer = viewModel::clearCartCustomerToVarios,
                             onCustomerNameChange = viewModel::updateCustomerName,
                             onCustomerAddressChange = viewModel::updateCustomerAddress,
                             onCustomerWhatsappChange = viewModel::updateCustomerWhatsapp,
@@ -431,6 +434,7 @@ fun PosScreen(
             PosCartPanel(
                 cartState = cartState,
                 settings = snapshot.settings,
+                registeredCustomers = snapshot.customers,
                 onStepQty = viewModel::stepCartItemQuantity,
                 onSetQty = viewModel::updateCartItemQuantity,
                 onSetPrice = viewModel::updateCartItemUnitPrice,
@@ -445,6 +449,8 @@ fun PosScreen(
                 onDocTypeChange = viewModel::updateCustomerDocType,
                 onDocNumberChange = viewModel::updateCustomerDocNumber,
                 onLookupCustomer = { force -> viewModel.lookupCustomerApi(force) },
+                onSelectRegisteredCustomer = viewModel::selectCustomerForPos,
+                onClearCustomer = viewModel::clearCartCustomerToVarios,
                 onCustomerNameChange = viewModel::updateCustomerName,
                 onCustomerAddressChange = viewModel::updateCustomerAddress,
                 onCustomerWhatsappChange = viewModel::updateCustomerWhatsapp,

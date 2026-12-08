@@ -7,6 +7,7 @@ import com.example.dagus.data.model.PosDocumentType
 import com.example.dagus.data.model.SaleWithItems
 import com.example.dagus.data.model.SunatBillingResult
 import com.example.dagus.data.model.SunatTaxCalculator
+import com.example.dagus.data.model.SunatUnits
 import com.example.dagus.data.model.TaxAffectation
 import com.example.dagus.data.model.formatMoney
 import kotlinx.coroutines.Dispatchers
@@ -67,7 +68,8 @@ class ApisPeruBillingService {
 
     suspend fun sendDocument(
         saleWithItems: SaleWithItems,
-        settings: StoreSettingsEntity
+        settings: StoreSettingsEntity,
+        serviceProductIds: Set<Long> = emptySet()
     ): SunatBillingResult = withContext(Dispatchers.IO) {
         val docType = saleWithItems.documentType
         if (!shouldSendToSunat(docType)) {
@@ -98,8 +100,8 @@ class ApisPeruBillingService {
         }
 
         val (endpointPath, payload) = when (docType) {
-            PosDocumentType.GUIA_REMISION -> "/despatch/send" to buildDespatchPayloadJson(saleWithItems, settings)
-            PosDocumentType.BOLETA, PosDocumentType.FACTURA -> "/invoice/send" to buildInvoicePayloadJson(saleWithItems, settings)
+            PosDocumentType.GUIA_REMISION -> "/despatch/send" to buildDespatchPayloadJson(saleWithItems, settings, serviceProductIds)
+            PosDocumentType.BOLETA, PosDocumentType.FACTURA -> "/invoice/send" to buildInvoicePayloadJson(saleWithItems, settings, serviceProductIds)
             else -> return@withContext SunatBillingResult(attempted = false)
         }
 
@@ -157,7 +159,8 @@ class ApisPeruBillingService {
 
     internal fun buildInvoicePayloadJson(
         saleWithItems: SaleWithItems,
-        settings: StoreSettingsEntity
+        settings: StoreSettingsEntity,
+        serviceProductIds: Set<Long> = emptySet()
     ): JSONObject {
         val sale = saleWithItems.sale
         val docType = saleWithItems.documentType
@@ -198,11 +201,13 @@ class ApisPeruBillingService {
             } else {
                 item.description
             }
+            val isServiceItem = isSaleItemService(item, serviceProductIds)
+            val normalizedUnit = normalizeSunatUnitCode(item.unitCode, isServiceItem)
 
             detailsArr.put(
                 JSONObject().apply {
                     put("codProducto", item.productId?.let { "P$it" } ?: "SERV${idx + 1}")
-                    put("unidad", item.unitCode.ifBlank { "NIU" })
+                    put("unidad", normalizedUnit)
                     put("descripcion", fullDesc)
                     put("cantidad", qty)
                     put("mtoValorUnitario", valorUnitario)
@@ -272,7 +277,8 @@ class ApisPeruBillingService {
 
     internal fun buildDespatchPayloadJson(
         saleWithItems: SaleWithItems,
-        settings: StoreSettingsEntity
+        settings: StoreSettingsEntity,
+        serviceProductIds: Set<Long> = emptySet()
     ): JSONObject {
         val sale = saleWithItems.sale
         val meta = saleWithItems.notesMetadata
@@ -305,10 +311,12 @@ class ApisPeruBillingService {
             } else {
                 item.description
             }
+            val isServiceItem = isSaleItemService(item, serviceProductIds)
+            val normalizedUnit = normalizeSunatUnitCode(item.unitCode, isServiceItem)
             detailsArr.put(
                 JSONObject().apply {
                     put("codigo", item.productId?.let { "P$it" } ?: "ITEM${idx + 1}")
-                    put("unidad", item.unitCode.ifBlank { "NIU" })
+                    put("unidad", normalizedUnit)
                     put("descripcion", fullDesc)
                     put("cantidad", item.quantity.coerceAtLeast(0.0001))
                 }
@@ -489,7 +497,21 @@ class ApisPeruBillingService {
         return sdf.format(Date(epochMillis))
     }
 
+    private fun isSaleItemService(
+        item: com.example.dagus.data.local.SaleItemEntity,
+        serviceProductIds: Set<Long>
+    ): Boolean {
+        if (item.productId != null && item.productId in serviceProductIds) return true
+        val raw = item.unitCode.trim().uppercase(Locale.ROOT)
+        if (raw == "ZZ" || raw.startsWith("SERV")) return true
+        if (item.variantName?.trim().equals("Servicio", ignoreCase = true)) return true
+        return false
+    }
+
     companion object {
+        fun normalizeSunatUnitCode(rawUnit: String?, isService: Boolean = false): String =
+            SunatUnits.normalizeSunatUnitCode(rawUnit, isService)
+
         fun shouldSendToSunat(documentType: PosDocumentType): Boolean =
             documentType == PosDocumentType.BOLETA ||
                 documentType == PosDocumentType.FACTURA ||

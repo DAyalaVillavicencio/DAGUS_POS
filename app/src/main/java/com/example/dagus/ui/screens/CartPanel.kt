@@ -24,16 +24,18 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.LocalShipping
 import androidx.compose.material.icons.rounded.Payments
-import androidx.compose.material.icons.rounded.PersonSearch
+import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.RequestQuote
 import androidx.compose.material.icons.rounded.Restore
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.ShoppingCartCheckout
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.VerifiedUser
@@ -73,6 +75,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.dagus.data.local.CustomerCacheEntity
 import com.example.dagus.data.local.ProductVariantEntity
 import com.example.dagus.data.local.StoreSettingsEntity
 import com.example.dagus.data.model.CartItem
@@ -104,6 +107,7 @@ import com.example.ui.theme.RedCritical
 fun PosCartPanel(
     cartState: PosCartUiState,
     settings: StoreSettingsEntity,
+    registeredCustomers: List<CustomerCacheEntity> = emptyList(),
     onStepQty: (String, Double) -> Unit,
     onSetQty: (String, Double) -> Unit,
     onSetPrice: (String, Double) -> Unit,
@@ -118,6 +122,8 @@ fun PosCartPanel(
     onDocTypeChange: (CustomerDocType) -> Unit,
     onDocNumberChange: (String) -> Unit,
     onLookupCustomer: (Boolean) -> Unit,
+    onSelectRegisteredCustomer: (CustomerCacheEntity) -> Unit = {},
+    onClearCustomer: () -> Unit = {},
     onCustomerNameChange: (String) -> Unit,
     onCustomerAddressChange: (String) -> Unit,
     onCustomerWhatsappChange: (String) -> Unit,
@@ -209,6 +215,21 @@ fun PosCartPanel(
             }
         }
 
+        // Customer Identification Card — ALWAYS visible in Checkout (DNI 8 / RUC 11 + Lupa + Name + Address)
+        CheckoutCustomerCard(
+            cartState = cartState,
+            docType = docType,
+            registeredCustomers = registeredCustomers,
+            onDocTypeChange = onDocTypeChange,
+            onDocNumberChange = onDocNumberChange,
+            onLookupCustomer = onLookupCustomer,
+            onSelectRegisteredCustomer = onSelectRegisteredCustomer,
+            onClearCustomer = onClearCustomer,
+            onCustomerNameChange = onCustomerNameChange,
+            onCustomerAddressChange = onCustomerAddressChange,
+            onCustomerWhatsappChange = onCustomerWhatsappChange
+        )
+
         if (cartState.items.isEmpty()) {
             Surface(
                 shape = RoundedCornerShape(16.dp),
@@ -218,14 +239,14 @@ fun PosCartPanel(
             ) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.padding(24.dp),
+                    modifier = Modifier.padding(20.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.ShoppingCartCheckout,
                         contentDescription = null,
                         tint = DagusSky,
-                        modifier = Modifier.size(38.dp)
+                        modifier = Modifier.size(34.dp)
                     )
                     Text("Tu cesta está vacía", style = MaterialTheme.typography.titleSmall, color = DagusNavy)
                     Text(
@@ -373,266 +394,7 @@ fun PosCartPanel(
                 }
             }
 
-            // Customer Identification Card (APIsPeru DNI/RUC + Smart Cache)
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = Color.White,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Identificación del Cliente", style = MaterialTheme.typography.titleSmall, color = DagusNavy)
-                        Text(
-                            text = if (docType == PosDocumentType.FACTURA) "RUC 11 dígitos obligatorio" else "Auto DNI (8) / RUC (11)",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (docType == PosDocumentType.FACTURA) AmberWarning else DagusSky,
-                            fontWeight = if (docType == PosDocumentType.FACTURA) FontWeight.Bold else FontWeight.Normal
-                        )
-                    }
-
-                    if (docType == PosDocumentType.FACTURA && cartState.docNumber.filter { it.isDigit() }.length != 11) {
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = AmberContainer,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
-                                text = "Para emitir Factura (F001), el cliente debe tener un RUC válido de 11 dígitos.",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = AmberOnContainer,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                            )
-                        }
-                    }
-
-                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                        CustomerDocType.entries.forEachIndexed { idx, type ->
-                            SegmentedButton(
-                                selected = cartState.docType == type,
-                                onClick = { onDocTypeChange(type) },
-                                enabled = docType != PosDocumentType.FACTURA || type == CustomerDocType.RUC,
-                                shape = SegmentedButtonDefaults.itemShape(idx, CustomerDocType.entries.size),
-                                modifier = Modifier.testTag("doc_type_${type.name}")
-                            ) {
-                                Text(type.label, maxLines = 1)
-                            }
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedTextField(
-                            value = cartState.docNumber,
-                            onValueChange = onDocNumberChange,
-                            label = {
-                                Text(
-                                    when (cartState.docType) {
-                                        CustomerDocType.DNI -> "N° DNI (8 dígitos)"
-                                        CustomerDocType.RUC -> "N° RUC (11 dígitos)"
-                                        CustomerDocType.SIN_DOCUMENTO -> "DNI (8) o RUC (11)"
-                                    }
-                                )
-                            },
-                            placeholder = { Text("Ej. 45891234 o 20601234567") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(
-                                keyboardType = KeyboardType.Number,
-                                imeAction = ImeAction.Search
-                            ),
-                            keyboardActions = KeyboardActions(
-                                onSearch = { onLookupCustomer(false) }
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("customer_doc_input")
-                        )
-                        Button(
-                            onClick = { onLookupCustomer(false) },
-                            enabled = !cartState.isLookingUpCustomer && cartState.docNumber.isNotBlank(),
-                            colors = ButtonDefaults.buttonColors(containerColor = DagusNavy),
-                            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                            modifier = Modifier
-                                .height(54.dp)
-                                .testTag("lookup_customer_api_button")
-                        ) {
-                            if (cartState.isLookingUpCustomer) {
-                                CircularProgressIndicator(
-                                    color = Color.White,
-                                    strokeWidth = 2.dp,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text("Consultando...", style = MaterialTheme.typography.labelMedium, maxLines = 1)
-                            } else {
-                                Icon(Icons.Rounded.PersonSearch, contentDescription = "Consultar DNI o RUC", modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Consultar", style = MaterialTheme.typography.labelMedium, maxLines = 1)
-                            }
-                        }
-                    }
-
-                    if (cartState.sunatEstado.isNotBlank() || cartState.sunatCondicion.isNotBlank()) {
-                        val estado = cartState.sunatEstado.uppercase()
-                        val condicion = cartState.sunatCondicion.uppercase()
-                        val isHealthy = (estado.isBlank() || estado == "ACTIVO") &&
-                            (condicion.isBlank() || condicion == "HABIDO")
-                        val isCritical = estado.contains("BAJA") ||
-                            estado.contains("SUSPENSION") ||
-                            condicion.contains("NO HABIDO") ||
-                            condicion.contains("NO HALLADO")
-
-                        val badgeBg = when {
-                            isHealthy -> EmeraldContainer
-                            isCritical -> RedContainer
-                            else -> AmberContainer
-                        }
-                        val badgeFg = when {
-                            isHealthy -> EmeraldOnContainer
-                            isCritical -> RedCritical
-                            else -> AmberOnContainer
-                        }
-                        val badgeLabel = listOf(cartState.sunatEstado, cartState.sunatCondicion)
-                            .filter { it.isNotBlank() }
-                            .joinToString(" • ")
-
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = badgeBg,
-                            border = BorderStroke(1.dp, badgeFg.copy(alpha = 0.25f)),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("sunat_status_badge")
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (isHealthy) Icons.Rounded.VerifiedUser else Icons.Rounded.WarningAmber,
-                                    contentDescription = "Estado SUNAT",
-                                    tint = badgeFg,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Text(
-                                    text = "SUNAT: $badgeLabel",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.Bold,
-                                    color = badgeFg
-                                )
-                            }
-                        }
-                    }
-
-                    cartState.lookupFeedback?.let { feedback ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = feedback,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (cartState.customerFromCache) DagusNavy else EmeraldPrimary,
-                                modifier = Modifier.weight(1f)
-                            )
-                            if (cartState.customerFromCache) {
-                                Surface(
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = DagusSkySoft,
-                                    border = BorderStroke(1.dp, DagusSky.copy(alpha = 0.4f)),
-                                    modifier = Modifier
-                                        .clickable(enabled = !cartState.isLookingUpCustomer) {
-                                            onLookupCustomer(true)
-                                        }
-                                        .testTag("refresh_customer_api_button")
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
-                                    ) {
-                                        Icon(
-                                            Icons.Rounded.Refresh,
-                                            contentDescription = "Actualizar datos desde SUNAT",
-                                            tint = DagusNavy,
-                                            modifier = Modifier.size(14.dp)
-                                        )
-                                        Text(
-                                            text = "Actualizar datos",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = DagusNavy
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    cartState.lookupError?.let { errorMsg ->
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = RedContainer,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("customer_lookup_error")
-                        ) {
-                            Text(
-                                text = errorMsg,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = RedCritical,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
-                            )
-                        }
-                    }
-
-                    OutlinedTextField(
-                        value = cartState.customerName,
-                        onValueChange = onCustomerNameChange,
-                        label = { Text("Nombre o Razón Social") },
-                        placeholder = { Text("CLIENTE VARIOS") },
-                        singleLine = true,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("customer_name_input")
-                    )
-
-                    if (cartState.docType != CustomerDocType.SIN_DOCUMENTO || cartState.customerAddress.isNotBlank()) {
-                        OutlinedTextField(
-                            value = cartState.customerAddress,
-                            onValueChange = onCustomerAddressChange,
-                            label = { Text("Dirección (opcional)") },
-                            singleLine = true,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("customer_address_input")
-                        )
-                    }
-
-                    OutlinedTextField(
-                        value = cartState.customerWhatsapp,
-                        onValueChange = onCustomerWhatsappChange,
-                        label = { Text("WhatsApp cliente (opcional, ej. 948123456)") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("customer_whatsapp_input")
-                    )
-                }
-            }
+            // Customer card is rendered above so it is always visible during checkout
 
             // Payment Method & Cash Change (only when paying/billing, hidden for Cotización & Guía)
             if (needsPayment) {
@@ -1158,4 +920,446 @@ private fun CartItemCard(
         }
     }
 }
+
+@Composable
+private fun CheckoutCustomerCard(
+    cartState: PosCartUiState,
+    docType: PosDocumentType,
+    registeredCustomers: List<CustomerCacheEntity>,
+    onDocTypeChange: (CustomerDocType) -> Unit,
+    onDocNumberChange: (String) -> Unit,
+    onLookupCustomer: (Boolean) -> Unit,
+    onSelectRegisteredCustomer: (CustomerCacheEntity) -> Unit,
+    onClearCustomer: () -> Unit,
+    onCustomerNameChange: (String) -> Unit,
+    onCustomerAddressChange: (String) -> Unit,
+    onCustomerWhatsappChange: (String) -> Unit
+) {
+    val isFactura = docType == PosDocumentType.FACTURA
+    val cleanDocDigits = cartState.docNumber.filter { it.isDigit() }
+    val facturaMissingRuc = isFactura && cleanDocDigits.length != 11
+    val facturaMissingAddress = isFactura && cartState.customerAddress.isBlank()
+    val hasCustomerInfo = cleanDocDigits.isNotEmpty() ||
+        cartState.customerName.isNotBlank() ||
+        cartState.customerAddress.isNotBlank()
+
+    // Quick autocomplete suggestions from local/Supabase `clientes` table
+    val matchingSuggestions = remember(registeredCustomers, cartState.docNumber, cartState.customerName, isFactura) {
+        val query = cleanDocDigits.ifEmpty { cartState.customerName.trim() }
+        if (query.length < 2) {
+            emptyList()
+        } else {
+            val lower = query.lowercase()
+            registeredCustomers
+                .filter { c ->
+                    val matchesType = !isFactura || c.docNumber.filter { it.isDigit() }.length == 11
+                    val notAlreadyExact = c.docNumber != cleanDocDigits || c.fullName != cartState.customerName
+                    matchesType && notAlreadyExact && (
+                        c.docNumber.contains(query) ||
+                            c.fullName.lowercase().contains(lower)
+                        )
+                }
+                .take(3)
+        }
+    }
+
+    val canLookup = if (isFactura) {
+        cleanDocDigits.length == 11
+    } else {
+        cleanDocDigits.length == 8 || cleanDocDigits.length == 11
+    }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = Color.White,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (isFactura && (facturaMissingRuc || facturaMissingAddress)) {
+                AmberWarning.copy(alpha = 0.7f)
+            } else {
+                MaterialTheme.colorScheme.outlineVariant
+            }
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("checkout_customer_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            // Header row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Person,
+                        contentDescription = null,
+                        tint = DagusNavy,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Column {
+                        Text(
+                            text = "Cliente (DNI / RUC)",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = DagusNavy
+                        )
+                        Text(
+                            text = if (isFactura) {
+                                "Factura requiere RUC (11 dígitos) y Dirección Fiscal"
+                            } else {
+                                "DNI (8), RUC (11) o sin documento (Clientes Varios)"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isFactura) AmberOnContainer else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                if (hasCustomerInfo) {
+                    TextButton(
+                        onClick = onClearCustomer,
+                        modifier = Modifier.testTag("clear_customer_button")
+                    ) {
+                        Text(
+                            text = if (isFactura) "Limpiar" else "Clientes Varios",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = DagusSky
+                        )
+                    }
+                }
+            }
+
+            // Document type segmented selector (locked to RUC on Factura)
+            val docOptions = listOf(
+                CustomerDocType.SIN_DOCUMENTO to "Sin Doc.",
+                CustomerDocType.DNI to "DNI (8)",
+                CustomerDocType.RUC to "RUC (11)"
+            )
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                docOptions.forEachIndexed { index, (option, label) ->
+                    val enabled = !isFactura || option == CustomerDocType.RUC
+                    SegmentedButton(
+                        selected = cartState.docType == option,
+                        onClick = { if (enabled) onDocTypeChange(option) },
+                        enabled = enabled,
+                        shape = SegmentedButtonDefaults.itemShape(index = index, count = docOptions.size),
+                        colors = SegmentedButtonDefaults.colors(
+                            activeContainerColor = DagusNavy,
+                            activeContentColor = Color.White
+                        ),
+                        modifier = Modifier.testTag("customer_doctype_${option.name}")
+                    ) {
+                        Text(label, maxLines = 1, style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+
+            // Factura requirement banner when incomplete
+            if (isFactura && (facturaMissingRuc || facturaMissingAddress)) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = AmberContainer,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("factura_requirement_banner")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.WarningAmber,
+                            contentDescription = null,
+                            tint = AmberOnContainer,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = if (facturaMissingRuc) {
+                                "Ingresa un RUC válido de 11 dígitos para emitir Factura (F001)."
+                            } else {
+                                "La Dirección Fiscal es obligatoria para emitir Factura (F001)."
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AmberOnContainer,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
+            // DNI / RUC input + Magnifying Glass (Lupa) / Consultar button
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = cartState.docNumber,
+                    onValueChange = onDocNumberChange,
+                    label = {
+                        Text(
+                            if (isFactura) "RUC (11 dígitos) *" else "DNI (8) / RUC (11)"
+                        )
+                    },
+                    placeholder = {
+                        Text(if (isFactura) "20100047218" else "DNI 8 o RUC 11 dígitos")
+                    },
+                    singleLine = true,
+                    isError = facturaMissingRuc && cleanDocDigits.isNotEmpty(),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Number,
+                        imeAction = ImeAction.Search
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onSearch = { onLookupCustomer(false) }
+                    ),
+                    trailingIcon = {
+                        if (cartState.docNumber.isNotEmpty()) {
+                            IconButton(
+                                onClick = { onDocNumberChange("") },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Borrar documento",
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("customer_doc_input")
+                )
+
+                Button(
+                    onClick = { onLookupCustomer(false) },
+                    enabled = !cartState.isLookingUpCustomer && (canLookup || cleanDocDigits.isNotEmpty()),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = DagusNavy,
+                        contentColor = Color.White
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .height(54.dp)
+                        .testTag("lookup_customer_api_button")
+                ) {
+                    if (cartState.isLookingUpCustomer) {
+                        CircularProgressIndicator(
+                            color = Color.White,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = "Consultar DNI o RUC en clientes y APIsPeru",
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+
+            // Registered customer autocomplete suggestions from Room / Supabase `clientes`
+            if (matchingSuggestions.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "Clientes registrados:",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    matchingSuggestions.forEach { customer ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = DagusSkySoft,
+                            border = BorderStroke(1.dp, DagusSky.copy(alpha = 0.35f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onSelectRegisteredCustomer(customer) }
+                                .testTag("customer_suggestion_${customer.docNumber}")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = customer.fullName,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = DagusNavy,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${customer.docType}: ${customer.docNumber}" +
+                                            if (customer.address.isNotBlank()) " • ${customer.address}" else "",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Text(
+                                    text = "Usar",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = DagusSky,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // SUNAT status pill + Lookup source feedback + Force-refresh button
+            if (cartState.sunatEstado.isNotBlank() || cartState.lookupFeedback != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        if (cartState.sunatEstado.isNotBlank()) {
+                            val isActive = cartState.sunatEstado.equals("ACTIVO", ignoreCase = true)
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = if (isActive) EmeraldContainer else AmberContainer
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.VerifiedUser,
+                                        contentDescription = null,
+                                        tint = if (isActive) EmeraldOnContainer else AmberOnContainer,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Text(
+                                        text = buildString {
+                                            append(cartState.sunatEstado)
+                                            if (cartState.sunatCondicion.isNotBlank()) {
+                                                append(" • ")
+                                                append(cartState.sunatCondicion)
+                                            }
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (isActive) EmeraldOnContainer else AmberOnContainer,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+                        cartState.lookupFeedback?.let { feedback ->
+                            Text(
+                                text = feedback,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = EmeraldPrimary,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                    if (cartState.customerFromCache && canLookup && !cartState.isLookingUpCustomer) {
+                        TextButton(
+                            onClick = { onLookupCustomer(true) },
+                            modifier = Modifier.testTag("refresh_customer_api_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Actualizar desde APIsPeru",
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("APIsPeru", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+            }
+
+            // Lookup error message
+            cartState.lookupError?.let { err ->
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = RedContainer,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("customer_lookup_error")
+                ) {
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = RedCritical,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+            }
+
+            // Nombre / Razón Social
+            OutlinedTextField(
+                value = cartState.customerName,
+                onValueChange = onCustomerNameChange,
+                label = {
+                    Text(if (isFactura) "Razón Social *" else "Nombre / Razón Social")
+                },
+                placeholder = {
+                    Text(if (isFactura) "Razón Social del cliente" else "Clientes Varios")
+                },
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("customer_name_input")
+            )
+
+            // Dirección — ALWAYS visible (mandatory for Facturas, optional for Boleta/NV/Cotización)
+            OutlinedTextField(
+                value = cartState.customerAddress,
+                onValueChange = onCustomerAddressChange,
+                label = {
+                    Text(if (isFactura) "Dirección Fiscal *" else "Dirección (opcional)")
+                },
+                placeholder = {
+                    Text(
+                        if (isFactura) "Dirección fiscal obligatoria para Factura" else "Dirección del cliente"
+                    )
+                },
+                singleLine = true,
+                isError = facturaMissingAddress,
+                supportingText = if (facturaMissingAddress) {
+                    { Text("Obligatoria en Facturas (F001)", color = RedCritical) }
+                } else null,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("customer_address_input")
+            )
+
+            // WhatsApp
+            OutlinedTextField(
+                value = cartState.customerWhatsapp,
+                onValueChange = onCustomerWhatsappChange,
+                label = { Text("WhatsApp (opcional)") },
+                placeholder = { Text("999888777") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("customer_whatsapp_input")
+            )
+        }
+    }
+}
+
 

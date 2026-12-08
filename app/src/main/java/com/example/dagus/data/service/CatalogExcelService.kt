@@ -353,27 +353,8 @@ object CatalogExcelService {
             .replace("ú", "u")
             .replace(" ", "_")
 
-    internal fun normalizeUnitCode(raw: String): String {
-        val clean = raw.trim().uppercase(Locale.ROOT)
-        if (clean.isEmpty()) return "NIU"
-        if (SunatUnits.all.any { it.code.equals(clean, ignoreCase = true) }) return clean
-        return when (clean) {
-            "KG", "KILO", "KILOGRAMO", "KILOGRAMOS" -> "KGM"
-            "UND", "UNID", "UNIDAD", "UNIDADES", "PZA", "PIEZA" -> "NIU"
-            "ZZ", "SERV", "SERVICIO", "SERVICIOS" -> "ZZ"
-            "L", "LT", "LITRO", "LITROS" -> "LTR"
-            "SACO", "SACOS" -> "SA"
-            "BOLSA", "BOLSAS" -> "BG"
-            "ARROBA", "ARROBAS" -> "ARR"
-            "GALON", "GALÓN", "GALONES" -> "GLL"
-            "CAJA", "CAJAS" -> "BX"
-            "DISPLAY" -> "DYP"
-            "TIRA", "TIRAS" -> "TIRA"
-            "PAQUETE", "PAQUETES", "PAQ" -> "PK"
-            "DOCENA", "DOCENAS" -> "DZN"
-            else -> clean.take(5)
-        }
-    }
+    internal fun normalizeUnitCode(raw: String): String =
+        SunatUnits.normalizeSunatUnitCode(raw, isService = false)
 
     internal fun normalizeExpiryCell(raw: String): String {
         val clean = raw.trim()

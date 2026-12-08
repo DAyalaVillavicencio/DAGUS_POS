@@ -37,16 +37,21 @@ import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.TableChart
+import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -606,6 +611,7 @@ private data class VariantDraft(
     val barcode: String = ""
 )
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ProductEditorDialog(
     existing: ProductWithDetails?,
@@ -626,7 +632,14 @@ private fun ProductEditorDialog(
         mutableStateOf(existing?.product?.categoryId ?: categories.firstOrNull()?.category?.id ?: 0L)
     }
     var selectedSubcategoryId by remember { mutableStateOf(existing?.product?.subcategoryId) }
-    var baseUnitCode by remember { mutableStateOf(existing?.product?.baseUnitCode ?: "NIU") }
+    var baseUnitCode by remember {
+        mutableStateOf(
+            SunatUnits.normalizeSunatUnitCode(
+                rawUnit = existing?.product?.baseUnitCode ?: "NIU",
+                isService = existing?.product?.isService ?: false
+            )
+        )
+    }
     var costPriceText by remember { mutableStateOf(existing?.product?.costPrice?.let { formatMoney(it) } ?: "0.00") }
     var minStockText by remember { mutableStateOf(existing?.product?.minStockAlert?.let { formatQty(it) } ?: "10") }
     var tracksExpiry by remember { mutableStateOf(existing?.product?.tracksExpiry ?: false) }
@@ -646,7 +659,7 @@ private fun ProductEditorDialog(
                         VariantDraft(
                             id = v.id,
                             name = v.name,
-                            unitCode = v.unitCode,
+                            unitCode = SunatUnits.normalizeSunatUnitCode(v.unitCode, existing.product.isService),
                             conversionFactor = formatQty(v.conversionFactor),
                             salePrice = formatMoney(v.salePrice),
                             barcode = v.barcode.orEmpty()
@@ -903,23 +916,42 @@ private fun ProductEditorDialog(
                         }
                     }
 
-                    // Base Unit SUNAT + Cost + Min Alert
-                    Box {
-                        val u = SunatUnits.byCode(baseUnitCode)
-                        OutlinedButton(
-                            onClick = { baseUnitMenuExpanded = true },
-                            modifier = Modifier.fillMaxWidth()
+                    // Unidad de Medida Oficial SUNAT (Catálogo 03)
+                    val selectedBaseUnit = SunatUnits.byCode(baseUnitCode)
+                    ExposedDropdownMenuBox(
+                        expanded = baseUnitMenuExpanded,
+                        onExpandedChange = { baseUnitMenuExpanded = !baseUnitMenuExpanded },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        OutlinedTextField(
+                            value = "${selectedBaseUnit.code} - ${selectedBaseUnit.name}",
+                            onValueChange = {},
+                            readOnly = true,
+                            label = { Text("Unidad de Medida (SUNAT Catálogo 03)") },
+                            trailingIcon = {
+                                ExposedDropdownMenuDefaults.TrailingIcon(expanded = baseUnitMenuExpanded)
+                            },
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedContainerColor = Color.White,
+                                unfocusedContainerColor = Color.White
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                                .testTag("product_unit_selector")
+                        )
+                        ExposedDropdownMenu(
+                            expanded = baseUnitMenuExpanded,
+                            onDismissRequest = { baseUnitMenuExpanded = false }
                         ) {
-                            Text("Unidad Base: ${u.name} (${u.code})")
-                        }
-                        DropdownMenu(expanded = baseUnitMenuExpanded, onDismissRequest = { baseUnitMenuExpanded = false }) {
                             SunatUnits.all.forEach { unit ->
                                 DropdownMenuItem(
-                                    text = { Text("${unit.name} (${unit.code})") },
+                                    text = { Text("${unit.code} - ${unit.name}") },
                                     onClick = {
                                         baseUnitCode = unit.code
                                         baseUnitMenuExpanded = false
-                                    }
+                                    },
+                                    modifier = Modifier.testTag("unit_option_${unit.code}")
                                 )
                             }
                         }
@@ -1032,14 +1064,22 @@ private fun ProductEditorDialog(
                                     Box(modifier = Modifier.weight(1f)) {
                                         OutlinedButton(
                                             onClick = { unitDrop = true },
-                                            modifier = Modifier.fillMaxWidth()
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("variant_unit_selector_$idx")
                                         ) {
                                             Text(draft.unitCode, maxLines = 1)
+                                            Icon(
+                                                Icons.Rounded.ArrowDropDown,
+                                                contentDescription = "Seleccionar unidad SUNAT",
+                                                modifier = Modifier.size(18.dp)
+                                            )
                                         }
                                         DropdownMenu(expanded = unitDrop, onDismissRequest = { unitDrop = false }) {
                                             SunatUnits.all.forEach { u ->
                                                 DropdownMenuItem(
-                                                    text = { Text("${u.name} (${u.code})") },
+                                                    text = { Text("${u.code} - ${u.name}") },
                                                     onClick = {
                                                         variantDrafts[idx] = draft.copy(unitCode = u.code)
                                                         unitDrop = false
@@ -1134,14 +1174,16 @@ private fun ProductEditorDialog(
                     Button(
                         onClick = {
                             val cleanName = name.trim()
+                            val normalizedBaseUnit = SunatUnits.normalizeSunatUnitCode(baseUnitCode, isService)
                             val validVariants = variantDrafts.mapNotNull { d ->
                                 val price = d.salePrice.replace(",", ".").toDoubleOrNull() ?: return@mapNotNull null
                                 val factor = d.conversionFactor.replace(",", ".").toDoubleOrNull()?.coerceAtLeast(0.001) ?: 1.0
+                                val normalizedVariantUnit = SunatUnits.normalizeSunatUnitCode(d.unitCode, isService)
                                 ProductVariantEntity(
                                     id = d.id,
                                     productId = existing?.product?.id ?: 0L,
-                                    name = d.name.trim().ifEmpty { SunatUnits.byCode(d.unitCode).name },
-                                    unitCode = d.unitCode,
+                                    name = d.name.trim().ifEmpty { SunatUnits.byCode(normalizedVariantUnit).name },
+                                    unitCode = normalizedVariantUnit,
                                     conversionFactor = factor,
                                     salePrice = price,
                                     barcode = d.barcode.trim().ifEmpty { null }
@@ -1154,7 +1196,7 @@ private fun ProductEditorDialog(
                                     barcode = barcode.trim().ifEmpty { null },
                                     categoryId = selectedCategoryId,
                                     subcategoryId = selectedSubcategoryId,
-                                    baseUnitCode = baseUnitCode,
+                                    baseUnitCode = normalizedBaseUnit,
                                     costPrice = costPriceText.replace(",", ".").toDoubleOrNull() ?: 0.0,
                                     minStockAlert = if (isService) 0.0 else minStockText.replace(",", ".").toDoubleOrNull() ?: 10.0,
                                     imageUri = imageUri,

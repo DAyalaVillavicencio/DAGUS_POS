@@ -28,11 +28,14 @@ import com.example.dagus.data.model.SunatTaxBreakdown
 import com.example.dagus.data.model.SunatTaxCalculator
 import com.example.dagus.data.model.TaxAffectation
 import com.example.dagus.data.repository.RoomDagusStorageService
+import android.print.PrintAttributes
 import com.example.dagus.data.service.ApisPeruBillingService
 import com.example.dagus.data.service.CatalogExcelService
 import com.example.dagus.data.service.ExcelProductRow
 import com.example.dagus.data.service.ExternalIntegrationService
 import com.example.dagus.data.service.PasswordSecurity
+import com.example.dagus.data.service.ReceiptPrintFormat
+import com.example.dagus.data.service.ReceiptPrintService
 import com.example.dagus.data.service.SupabaseCloudService
 import com.example.dagus.data.service.SupabaseConfigResolver
 import com.example.dagus.data.service.SupabaseRealtimeClient
@@ -77,8 +80,12 @@ class ExampleRobolectricTest {
             composeTestRule.onAllNodesWithTag("rail_pos_screen").fetchSemanticsNodes().isNotEmpty()
         }
 
-        // POS search barcode scan button is visible
+        // POS search barcode scan button AND checkout customer DNI/RUC inputs are visible immediately
         assertTrue(composeTestRule.onAllNodesWithTag("pos_barcode_scan_button").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithTag("customer_doc_input").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithTag("lookup_customer_api_button").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithTag("customer_name_input").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithTag("customer_address_input").fetchSemanticsNodes().isNotEmpty())
 
         composeTestRule.onNodeWithTag("rail_catalog_screen").performClick()
         composeTestRule.waitForIdle()
@@ -90,6 +97,28 @@ class ExampleRobolectricTest {
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("rail_history_screen").performClick()
         composeTestRule.waitForIdle()
+        assertTrue(composeTestRule.onAllNodesWithTag("history_pdf_format_80mm").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithTag("history_pdf_format_a4").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithTag("history_download_pdf_NV01-000001").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithTag("history_share_pdf_NV01-000001").fetchSemanticsNodes().isNotEmpty())
+
+        // Open receipt modal and verify Ticket 80mm preview + Imprimir, Descargar PDF, and Compartir / RawBT controls
+        composeTestRule.onNodeWithTag("history_open_receipt_NV01-000001").performClick()
+        composeTestRule.waitForIdle()
+        assertTrue(composeTestRule.onAllNodesWithTag("thermal_80mm_preview_card").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithTag("receipt_format_80mm").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithTag("receipt_format_a4").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithTag("print_receipt_button").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithTag("download_pdf_button").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithTag("share_rawbt_pdf_button").fetchSemanticsNodes().isNotEmpty())
+        composeTestRule.onNodeWithTag("close_receipt_modal").performClick()
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("rail_customers_screen").performClick()
+        composeTestRule.waitForIdle()
+        assertTrue(composeTestRule.onAllNodesWithTag("customers_search_input").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeTestRule.onAllNodesWithTag("new_customer_button").fetchSemanticsNodes().isNotEmpty())
+
         composeTestRule.onNodeWithTag("rail_settings_screen").performClick()
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("settings_tab_users").performClick()
@@ -843,4 +872,309 @@ class ExampleRobolectricTest {
             db.close()
         }
     }
+
+    @Test
+    fun `customer directory persistence and document-specific DNI RUC address validation work correctly`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, DagusDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val storage = RoomDagusStorageService(db.dagusDao())
+            storage.initializeIfNeeded()
+
+            val snap0 = storage.observeSnapshot().first()
+            val prod = snap0.products.first { !it.product.isService && it.totalBaseStock >= 10.0 }
+            val variant = prod.variants.first()
+            val cartItem = CartItem(
+                cartKey = "P_${prod.product.id}",
+                productId = prod.product.id,
+                variantId = variant.id,
+                description = prod.product.name,
+                variantName = variant.name,
+                unitCode = variant.unitCode,
+                quantity = 1.0,
+                catalogUnitPrice = variant.salePrice,
+                appliedUnitPrice = variant.salePrice,
+                conversionFactor = variant.conversionFactor,
+                taxType = TaxAffectation.GRAVADO
+            )
+
+            // 1. Factura with valid 11-digit RUC but blank address MUST fail
+            var rejectedBlankAddress = false
+            try {
+                storage.completeSale(
+                    cartItems = listOf(cartItem),
+                    documentType = PosDocumentType.FACTURA,
+                    customerDocType = CustomerDocType.RUC,
+                    customerDocNumber = "20100047218",
+                    customerName = "EMPRESA PRUEBA SAC",
+                    customerAddress = "   ",
+                    customerWhatsapp = "",
+                    paymentMethod = PaymentMethod.EFECTIVO,
+                    amountReceived = variant.salePrice,
+                    attendedBy = "Administrador DAGUS"
+                )
+            } catch (_: IllegalArgumentException) {
+                rejectedBlankAddress = true
+            }
+            assertTrue("Factura should require non-blank address", rejectedBlankAddress)
+
+            // 2. Boleta without document defaults to CLIENTE VARIOS and succeeds
+            val boletaVarios = storage.completeSale(
+                cartItems = listOf(cartItem),
+                documentType = PosDocumentType.BOLETA,
+                customerDocType = CustomerDocType.SIN_DOCUMENTO,
+                customerDocNumber = "",
+                customerName = "",
+                customerAddress = "",
+                customerWhatsapp = "",
+                paymentMethod = PaymentMethod.EFECTIVO,
+                amountReceived = variant.salePrice,
+                attendedBy = "Administrador DAGUS"
+            )
+            assertEquals("B001-000001", boletaVarios.sale.fullNumber)
+            assertEquals("CLIENTE VARIOS", boletaVarios.sale.customerName)
+
+            // 3. Nota de Venta with 8-digit DNI succeeds and registers customer in `clientes`
+            val nvDni = storage.completeSale(
+                cartItems = listOf(cartItem),
+                documentType = PosDocumentType.NOTA_VENTA,
+                customerDocType = CustomerDocType.DNI,
+                customerDocNumber = "45678912",
+                customerName = "CARLOS RAMOS DIAZ",
+                customerAddress = "JR. LUCMA 101",
+                customerWhatsapp = "999111222",
+                paymentMethod = PaymentMethod.EFECTIVO,
+                amountReceived = variant.salePrice,
+                attendedBy = "Administrador DAGUS"
+            )
+            assertTrue(nvDni.sale.fullNumber.startsWith("NV01-"))
+            assertEquals("CARLOS RAMOS DIAZ", nvDni.sale.customerName)
+
+            // 4. Cotización without document succeeds as CLIENTE VARIOS
+            val cotVarios = storage.completeSale(
+                cartItems = listOf(cartItem),
+                documentType = PosDocumentType.COTIZACION,
+                customerDocType = CustomerDocType.SIN_DOCUMENTO,
+                customerDocNumber = "",
+                customerName = "",
+                customerAddress = "",
+                customerWhatsapp = "",
+                paymentMethod = PaymentMethod.EFECTIVO,
+                amountReceived = 0.0,
+                attendedBy = "Administrador DAGUS"
+            )
+            assertEquals("COT1-000001", cotVarios.sale.fullNumber)
+            assertEquals("CLIENTE VARIOS", cotVarios.sale.customerName)
+
+            // 5. Verify registered customer is exposed in snapshot and deleteCustomer removes it
+            val customersAfterSale = storage.observeSnapshot().first().customers
+            assertTrue(customersAfterSale.any { it.docNumber == "45678912" && it.fullName == "CARLOS RAMOS DIAZ" })
+
+            storage.deleteCustomer("45678912")
+            val customersAfterDelete = storage.observeSnapshot().first().customers
+            assertFalse(customersAfterDelete.any { it.docNumber == "45678912" })
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `native print attributes and PdfDocument export support 80mm dynamic height and ISO A4 in Downloads DAGUS_POS`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val settings = StoreSettingsEntity(
+            tradeName = "DAGUS",
+            razonSocial = "AYALA LOPEZ GERMAN NILO",
+            ruc = "10324862281",
+            address = "Plaza de armas s/n - Lucma"
+        )
+
+        // 1. PrintAttributes validation: 80mm = 3150 mils, A4 = ISO_A4
+        val thermalAttrs = ReceiptPrintService.buildPrintAttributes(ReceiptPrintFormat.THERMAL_80MM, 8500)
+        assertEquals(3150, thermalAttrs.mediaSize?.widthMils)
+        assertEquals(8500, thermalAttrs.mediaSize?.heightMils)
+        assertEquals(PrintAttributes.Margins.NO_MARGINS, thermalAttrs.minMargins)
+
+        val a4Attrs = ReceiptPrintService.buildPrintAttributes(ReceiptPrintFormat.SHEET_A4)
+        assertEquals(PrintAttributes.MediaSize.ISO_A4, a4Attrs.mediaSize)
+
+        fun buildSale(itemCount: Int) = SaleWithItems(
+            sale = SaleEntity(
+                id = 77L,
+                series = "F001",
+                correlative = 25,
+                fullNumber = "F001-000025",
+                documentTypeLabel = "FACTURA",
+                customerDocType = "RUC",
+                customerDocNumber = "20100047218",
+                customerName = "EMPRESA LUCMA SAC",
+                customerAddress = "JR. COMERCIO 120 - LUCMA",
+                paymentMethod = PaymentMethod.EFECTIVO.name,
+                totalAmount = itemCount * 10.0,
+                amountReceived = itemCount * 10.0,
+                changeGiven = 0.0
+            ),
+            items = (1..itemCount).map { i ->
+                SaleItemEntity(
+                    saleId = 77L,
+                    productId = i.toLong(),
+                    variantId = i.toLong(),
+                    description = "Producto Ferretería #$i",
+                    variantName = "Unidad",
+                    unitCode = "NIU",
+                    quantity = 1.0,
+                    catalogUnitPrice = 10.0,
+                    appliedUnitPrice = 10.0,
+                    isPriceEdited = false,
+                    isFreeSale = false,
+                    conversionFactor = 1.0,
+                    subtotal = 10.0,
+                    taxType = TaxAffectation.GRAVADO.name
+                )
+            }
+        )
+
+        val shortSale = buildSale(2)
+        val longSale = buildSale(12)
+        assertEquals("F001-000025.pdf", ReceiptPrintService.buildPdfFileName(shortSale))
+
+        // 2. Native PdfDocument Ticket 80mm: exact 227pt width & dynamic height growing with items
+        val short80mm = ReceiptPrintService.generateReceiptPdfBytes(context, shortSale, settings, ReceiptPrintFormat.THERMAL_80MM)
+        val long80mm = ReceiptPrintService.generateReceiptPdfBytes(context, longSale, settings, ReceiptPrintFormat.THERMAL_80MM)
+        assertEquals(ReceiptPrintService.THERMAL_80MM_WIDTH_PT, short80mm.pageWidthPt)
+        assertEquals(ReceiptPrintService.THERMAL_80MM_WIDTH_PT, long80mm.pageWidthPt)
+        assertTrue("80mm PDF height should grow dynamically with more items", long80mm.pageHeightPt > short80mm.pageHeightPt)
+        assertTrue("80mm PDF bytes should not be empty", short80mm.bytes.isNotEmpty())
+
+        // 3. Native PdfDocument ISO A4: 595 x 842 pt
+        val a4Pdf = ReceiptPrintService.generateReceiptPdfBytes(context, shortSale, settings, ReceiptPrintFormat.SHEET_A4)
+        assertEquals(ReceiptPrintService.A4_WIDTH_PT, a4Pdf.pageWidthPt)
+        assertEquals(ReceiptPrintService.A4_HEIGHT_PT, a4Pdf.pageHeightPt)
+        assertTrue("A4 PDF bytes should not be empty", a4Pdf.bytes.isNotEmpty())
+
+        // 4. Export saves to Downloads/DAGUS_POS & provides valid Open and Share/RawBT intents
+        val exported = ReceiptPrintService.exportReceiptPdf(context, shortSale, settings, ReceiptPrintFormat.THERMAL_80MM)
+        assertEquals("F001-000025.pdf", exported.fileName)
+        assertNotNull(exported.shareUri)
+        assertTrue(exported.byteSize > 0)
+
+        val openChooser = ReceiptPrintService.buildOpenPdfIntent(exported.shareUri)
+        assertEquals(android.content.Intent.ACTION_CHOOSER, openChooser.action)
+        val shareChooser = ReceiptPrintService.buildSharePdfIntent(exported.shareUri, shortSale, ReceiptPrintFormat.THERMAL_80MM)
+        assertEquals(android.content.Intent.ACTION_CHOOSER, shareChooser.action)
+
+        // 5. Ticket 80mm HTML layout (74mm centered inside 80mm) & crisp sans-serif pure-black typography
+        val thermalHtml = ReceiptPrintService.buildThermal80mmHtml(shortSale, settings, null)
+        assertTrue(thermalHtml.contains("width: 74mm"))
+        assertTrue(thermalHtml.contains("margin: 0 auto"))
+        assertTrue(thermalHtml.contains("padding: 3mm 2mm"))
+        assertTrue(thermalHtml.contains("box-sizing: border-box"))
+        assertTrue(thermalHtml.contains("Arial, Roboto, sans-serif"))
+        assertTrue(thermalHtml.contains("#000000"))
+        assertTrue(thermalHtml.contains("font-size: 13px"))
+        assertTrue(thermalHtml.contains("line-height: 1.35"))
+        assertTrue(thermalHtml.contains("font-size: 14px"))
+        assertTrue(thermalHtml.contains("font-size: 17px"))
+        assertTrue(thermalHtml.contains("text-align: center"))
+    }
+
+    @Test
+    fun `sunat catalog 03 unit normalization prevents error 2936 on new sales, retries, and despatch guides`() {
+        // 1. Direct helper tests
+        assertEquals("ZZ", ApisPeruBillingService.normalizeSunatUnitCode("NIU", isService = true))
+        assertEquals("ZZ", ApisPeruBillingService.normalizeSunatUnitCode("ARR", isService = true))
+        assertEquals("ZZ", ApisPeruBillingService.normalizeSunatUnitCode("", isService = true))
+
+        for (valid in listOf("NIU", "ZZ", "KGM", "GRM", "LTR", "MLT", "MTR", "BX", "BG", "PK", "DZN", "SET", "GLL", "TNE")) {
+            assertEquals(valid, ApisPeruBillingService.normalizeSunatUnitCode(valid.lowercase(), isService = false))
+        }
+
+        assertEquals("NIU", ApisPeruBillingService.normalizeSunatUnitCode("UND"))
+        assertEquals("NIU", ApisPeruBillingService.normalizeSunatUnitCode("UN"))
+        assertEquals("NIU", ApisPeruBillingService.normalizeSunatUnitCode("PZA"))
+        assertEquals("KGM", ApisPeruBillingService.normalizeSunatUnitCode("KG"))
+        assertEquals("KGM", ApisPeruBillingService.normalizeSunatUnitCode("KILO"))
+        assertEquals("LTR", ApisPeruBillingService.normalizeSunatUnitCode("LT"))
+        assertEquals("LTR", ApisPeruBillingService.normalizeSunatUnitCode("LITRO"))
+        assertEquals("BX", ApisPeruBillingService.normalizeSunatUnitCode("CAJA"))
+        assertEquals("PK", ApisPeruBillingService.normalizeSunatUnitCode("BOLSA"))
+        assertEquals("PK", ApisPeruBillingService.normalizeSunatUnitCode("PAQ"))
+        assertEquals("ZZ", ApisPeruBillingService.normalizeSunatUnitCode("SERV"))
+        assertEquals("NIU", ApisPeruBillingService.normalizeSunatUnitCode("ARR"))
+        assertEquals("NIU", ApisPeruBillingService.normalizeSunatUnitCode("SA"))
+        assertEquals("NIU", ApisPeruBillingService.normalizeSunatUnitCode("TIRA"))
+        assertEquals("NIU", ApisPeruBillingService.normalizeSunatUnitCode("DYP"))
+        assertEquals("NIU", ApisPeruBillingService.normalizeSunatUnitCode(""))
+        assertEquals("NIU", ApisPeruBillingService.normalizeSunatUnitCode("DESCONOCIDO"))
+
+        // 2. Catalog selector only contains official SUNAT Catalog 03 codes
+        val catalogCodes = com.example.dagus.data.model.SunatUnits.all.map { it.code }
+        assertTrue(catalogCodes.containsAll(listOf("NIU", "KGM", "LTR", "BX", "PK", "BG", "DZN", "ZZ")))
+        assertTrue(catalogCodes.all { it in com.example.dagus.data.model.SunatUnits.VALID_SUNAT_CATALOG_03_CODES })
+        assertFalse("ARR" in catalogCodes)
+        assertFalse("SA" in catalogCodes)
+        assertFalse("TIRA" in catalogCodes)
+        assertFalse("DYP" in catalogCodes)
+
+        // 3. Invoice & Despatch payload builders normalize legacy/invalid unit codes (including on retry)
+        val settings = StoreSettingsEntity(
+            tradeName = "DAGUS",
+            razonSocial = "AYALA LOPEZ GERMAN NILO",
+            ruc = "10324862281",
+            address = "Plaza de armas s/n - Lucma"
+        )
+        val legacySale = SaleWithItems(
+            sale = SaleEntity(
+                id = 88L,
+                series = "B001",
+                correlative = 9,
+                fullNumber = "B001-000009",
+                documentTypeLabel = "BOLETA DE VENTA",
+                customerDocType = "DNI",
+                customerDocNumber = "44556677",
+                customerName = "JUAN PEREZ",
+                totalAmount = 148.0,
+                amountReceived = 150.0,
+                changeGiven = 2.0
+            ),
+            items = listOf(
+                SaleItemEntity(
+                    saleId = 88L, productId = 1L, variantId = 2L,
+                    description = "Arroz Extra", variantName = "Arroba 11.5 kg",
+                    unitCode = "ARR", quantity = 1.0,
+                    catalogUnitPrice = 48.0, appliedUnitPrice = 48.0,
+                    isPriceEdited = false, isFreeSale = false, conversionFactor = 11.5, subtotal = 48.0
+                ),
+                SaleItemEntity(
+                    saleId = 88L, productId = 2L, variantId = 3L,
+                    description = "Azúcar Rubia", variantName = "Por Kilo",
+                    unitCode = "KG", quantity = 5.0,
+                    catalogUnitPrice = 4.0, appliedUnitPrice = 4.0,
+                    isPriceEdited = false, isFreeSale = false, conversionFactor = 1.0, subtotal = 20.0
+                ),
+                SaleItemEntity(
+                    saleId = 88L, productId = 99L, variantId = 99L,
+                    description = "Instalación Eléctrica", variantName = "Estándar",
+                    unitCode = "UND", quantity = 1.0,
+                    catalogUnitPrice = 80.0, appliedUnitPrice = 80.0,
+                    isPriceEdited = false, isFreeSale = false, conversionFactor = 1.0, subtotal = 80.0
+                )
+            )
+        )
+        val billing = ApisPeruBillingService()
+        val invoicePayload = billing.buildInvoicePayloadJson(legacySale, settings, serviceProductIds = setOf(99L))
+        val invDetails = invoicePayload.getJSONArray("details")
+        assertEquals("NIU", invDetails.getJSONObject(0).getString("unidad"))
+        assertEquals("KGM", invDetails.getJSONObject(1).getString("unidad"))
+        assertEquals("ZZ", invDetails.getJSONObject(2).getString("unidad"))
+
+        val despatchPayload = billing.buildDespatchPayloadJson(legacySale, settings, serviceProductIds = setOf(99L))
+        val dispDetails = despatchPayload.getJSONArray("details")
+        assertEquals("NIU", dispDetails.getJSONObject(0).getString("unidad"))
+        assertEquals("KGM", dispDetails.getJSONObject(1).getString("unidad"))
+        assertEquals("ZZ", dispDetails.getJSONObject(2).getString("unidad"))
+    }
 }
+
+

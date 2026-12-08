@@ -219,6 +219,9 @@ interface DagusDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertCustomer(customer: CustomerCacheEntity): Long
 
+    @Query("DELETE FROM clientes WHERE docNumber = :docNumber")
+    suspend fun deleteCustomerByDocNumber(docNumber: String)
+
     // Pending offline sync queue (pending_sync_ops)
     @Query("SELECT COUNT(*) FROM pending_sync_ops")
     fun observePendingSyncCount(): Flow<Int>

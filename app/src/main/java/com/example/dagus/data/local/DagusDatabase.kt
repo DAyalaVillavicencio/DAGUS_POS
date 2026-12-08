@@ -246,13 +246,13 @@ object DagusDemoSeeder {
         )
         dao.insertVariant(
             ProductVariantEntity(
-                productId = pArroz, name = "Arroba 11.5 kg", unitCode = "ARR",
+                productId = pArroz, name = "Arroba 11.5 kg", unitCode = "NIU",
                 conversionFactor = 11.5, salePrice = 48.00, barcode = "7750101000022"
             )
         )
         dao.insertVariant(
             ProductVariantEntity(
-                productId = pArroz, name = "Saco 50 kg", unitCode = "SA",
+                productId = pArroz, name = "Saco 50 kg", unitCode = "BG",
                 conversionFactor = 50.0, salePrice = 195.00, barcode = "7750101000039"
             )
         )
@@ -429,13 +429,13 @@ object DagusDemoSeeder {
         )
         dao.insertVariant(
             ProductVariantEntity(
-                productId = pAzucar, name = "Arroba 11.5 kg", unitCode = "ARR",
+                productId = pAzucar, name = "Arroba 11.5 kg", unitCode = "NIU",
                 conversionFactor = 11.5, salePrice = 43.00
             )
         )
         dao.insertVariant(
             ProductVariantEntity(
-                productId = pAzucar, name = "Saco 50 kg", unitCode = "SA",
+                productId = pAzucar, name = "Saco 50 kg", unitCode = "BG",
                 conversionFactor = 50.0, salePrice = 178.00
             )
         )
@@ -559,13 +559,13 @@ object DagusDemoSeeder {
         )
         dao.insertVariant(
             ProductVariantEntity(
-                productId = pDetergente, name = "Tira x 12 Sobres", unitCode = "TIRA",
+                productId = pDetergente, name = "Tira x 12 Sobres", unitCode = "PK",
                 conversionFactor = 1.5, salePrice = 11.00
             )
         )
         dao.insertVariant(
             ProductVariantEntity(
-                productId = pDetergente, name = "Display x 24", unitCode = "DYP",
+                productId = pDetergente, name = "Display x 24", unitCode = "PK",
                 conversionFactor = 3.0, salePrice = 21.50
             )
         )

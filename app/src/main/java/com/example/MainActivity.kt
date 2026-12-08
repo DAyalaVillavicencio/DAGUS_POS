@@ -28,12 +28,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.outlined.Inventory2
+import androidx.compose.material.icons.outlined.People
 import androidx.compose.material.icons.outlined.PointOfSale
 import androidx.compose.material.icons.outlined.ReceiptLong
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Warehouse
 import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.Inventory2
+import androidx.compose.material.icons.rounded.People
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PointOfSale
 import androidx.compose.material.icons.rounded.ReceiptLong
@@ -76,6 +78,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.dagus.data.model.UserRole
 import com.example.dagus.ui.screens.CatalogScreen
+import com.example.dagus.ui.screens.CustomersScreen
 import com.example.dagus.ui.screens.LoginScreen
 import com.example.dagus.ui.screens.PosScreen
 import com.example.dagus.ui.screens.ReceiptModalDialog
@@ -102,6 +105,7 @@ enum class DagusTab(
     CATALOG("catalog_screen", "Catálogo", Icons.Rounded.Inventory2, Icons.Outlined.Inventory2),
     STOCK("stock_screen", "Stock", Icons.Rounded.Warehouse, Icons.Outlined.Warehouse),
     HISTORY("history_screen", "Ventas", Icons.Rounded.ReceiptLong, Icons.Outlined.ReceiptLong),
+    CUSTOMERS("customers_screen", "Clientes", Icons.Rounded.People, Icons.Outlined.People),
     SETTINGS("settings_screen", "Ajustes", Icons.Rounded.Settings, Icons.Outlined.Settings, adminOnly = true)
 }
 
@@ -392,6 +396,16 @@ fun DagusPosApp(
                             },
                             sendingSunatSaleIds = sendingSunatSaleIds,
                             onRetrySunat = viewModel::retrySunatSend
+                        )
+                        DagusTab.CUSTOMERS -> CustomersScreen(
+                            snapshot = snapshot,
+                            authState = authState,
+                            onLogout = viewModel::logout,
+                            onUseCustomerInPos = { customer ->
+                                viewModel.selectCustomerForPos(customer)
+                                selectedTab = DagusTab.POS
+                            },
+                            viewModel = viewModel
                         )
                         DagusTab.SETTINGS -> SettingsScreen(
                             settings = snapshot.settings,

@@ -12,21 +12,26 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import android.widget.Toast
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Print
 import androidx.compose.material.icons.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -46,6 +51,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,9 +61,14 @@ import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -73,6 +84,7 @@ import com.example.dagus.data.model.formatMoney
 import com.example.dagus.data.model.formatQty
 import com.example.dagus.data.service.ApisPeruBillingService
 import com.example.dagus.data.service.ExternalIntegrationService
+import com.example.dagus.data.service.ReceiptPdfResult
 import com.example.dagus.data.service.ReceiptPrintFormat
 import com.example.dagus.data.service.ReceiptPrintService
 import com.example.ui.theme.AmberContainer
@@ -88,6 +100,9 @@ import com.example.ui.theme.EmeraldPrimary
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.RedContainer
 import com.example.ui.theme.RedCritical
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -103,6 +118,7 @@ fun ReceiptModalDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     var previewMode by remember { mutableStateOf(ReceiptPrintFormat.THERMAL_80MM) }
     var whatsappPhone by remember(saleWithItems.sale.id) {
         mutableStateOf(
@@ -110,6 +126,8 @@ fun ReceiptModalDialog(
         )
     }
     var statusBanner by remember { mutableStateOf<String?>(null) }
+    var lastExportedPdf by remember(saleWithItems.sale.id) { mutableStateOf<ReceiptPdfResult?>(null) }
+    var isExportingPdf by remember { mutableStateOf(false) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -176,13 +194,14 @@ fun ReceiptModalDialog(
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    // Format toggle preview (80mm vs A4)
+                    // Format toggle preview (80mm vs A4) — controls Imprimir, Descargar PDF & Compartir/RawBT
                     SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                         SegmentedButton(
                             selected = previewMode == ReceiptPrintFormat.THERMAL_80MM,
                             onClick = { previewMode = ReceiptPrintFormat.THERMAL_80MM },
                             shape = SegmentedButtonDefaults.itemShape(0, 2),
-                            icon = { Icon(Icons.Rounded.ReceiptLong, null, modifier = Modifier.size(16.dp)) }
+                            icon = { Icon(Icons.Rounded.ReceiptLong, null, modifier = Modifier.size(16.dp)) },
+                            modifier = Modifier.testTag("receipt_format_80mm")
                         ) {
                             Text("Ticket 80mm")
                         }
@@ -190,7 +209,8 @@ fun ReceiptModalDialog(
                             selected = previewMode == ReceiptPrintFormat.SHEET_A4,
                             onClick = { previewMode = ReceiptPrintFormat.SHEET_A4 },
                             shape = SegmentedButtonDefaults.itemShape(1, 2),
-                            icon = { Icon(Icons.Rounded.Description, null, modifier = Modifier.size(16.dp)) }
+                            icon = { Icon(Icons.Rounded.Description, null, modifier = Modifier.size(16.dp)) },
+                            modifier = Modifier.testTag("receipt_format_a4")
                         ) {
                             Text("Hoja A4")
                         }
@@ -225,19 +245,58 @@ fun ReceiptModalDialog(
                     statusBanner?.let { msg ->
                         Surface(
                             color = EmeraldContainer,
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.fillMaxWidth()
+                            border = BorderStroke(1.dp, EmeraldPrimary.copy(alpha = 0.35f)),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("receipt_status_banner")
                         ) {
-                            Text(
-                                text = msg,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = DagusNavy,
-                                modifier = Modifier.padding(10.dp)
-                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = msg,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = DagusNavy,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                lastExportedPdf?.let { pdf ->
+                                    Spacer(Modifier.width(8.dp))
+                                    OutlinedButton(
+                                        onClick = {
+                                            runCatching {
+                                                context.startActivity(ReceiptPrintService.buildOpenPdfIntent(pdf.shareUri))
+                                            }.onFailure {
+                                                Toast.makeText(
+                                                    context,
+                                                    "No se encontró un visor PDF instalado.",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                            }
+                                        },
+                                        border = BorderStroke(1.dp, DagusNavy),
+                                        modifier = Modifier.testTag("open_downloaded_pdf_button")
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.OpenInNew,
+                                            contentDescription = "Abrir PDF",
+                                            tint = DagusNavy,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Abrir PDF", color = DagusNavy, style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
                         }
                     }
 
-                    // 3 Immediate Action Buttons
+                    // Row 1: Native Android PrintManager (80mm 3150 mils / ISO A4) + Descargar PDF
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -245,43 +304,151 @@ fun ReceiptModalDialog(
                         Button(
                             onClick = {
                                 ReceiptPrintService.printReceipt(
-                                    context,
-                                    saleWithItems,
-                                    settings,
-                                    ReceiptPrintFormat.THERMAL_80MM
-                                )
+                                    context = context,
+                                    saleWithItems = saleWithItems,
+                                    settings = settings,
+                                    format = previewMode
+                                ).onSuccess { info ->
+                                    statusBanner = info
+                                }.onFailure { err ->
+                                    val msg = err.localizedMessage ?: "No se pudo iniciar la impresión nativa."
+                                    statusBanner = msg
+                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                }
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = DagusNavy),
                             modifier = Modifier
                                 .weight(1f)
                                 .height(48.dp)
-                                .testTag("print_80mm_button")
+                                .testTag("print_receipt_button")
                         ) {
-                            Icon(Icons.Rounded.Print, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Rounded.Print, contentDescription = "Imprimir", modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Ticket 80mm", maxLines = 1)
+                            Text(
+                                text = if (previewMode == ReceiptPrintFormat.THERMAL_80MM) "Imprimir 80mm" else "Imprimir A4",
+                                maxLines = 1
+                            )
                         }
+
                         OutlinedButton(
                             onClick = {
-                                ReceiptPrintService.printReceipt(
-                                    context,
-                                    saleWithItems,
-                                    settings,
-                                    ReceiptPrintFormat.SHEET_A4
-                                )
+                                if (isExportingPdf) return@OutlinedButton
+                                isExportingPdf = true
+                                coroutineScope.launch {
+                                    val res = withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            ReceiptPrintService.exportReceiptPdf(
+                                                context = context,
+                                                saleWithItems = saleWithItems,
+                                                settings = settings,
+                                                format = previewMode
+                                            )
+                                        }
+                                    }
+                                    isExportingPdf = false
+                                    res.onSuccess { pdf ->
+                                        lastExportedPdf = pdf
+                                        val msg = "PDF guardado en ${pdf.savedLocationLabel} (${pdf.format.label})"
+                                        statusBanner = msg
+                                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                    }.onFailure { err ->
+                                        val msg = "Error al generar PDF: ${err.localizedMessage ?: "intenta de nuevo"}"
+                                        statusBanner = msg
+                                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                    }
+                                }
                             },
+                            enabled = !isExportingPdf,
                             border = BorderStroke(1.5.dp, DagusSky),
                             modifier = Modifier
                                 .weight(1f)
                                 .height(48.dp)
-                                .testTag("print_a4_button")
+                                .testTag("download_pdf_button")
                         ) {
-                            Icon(Icons.Rounded.Description, contentDescription = null, tint = DagusNavy, modifier = Modifier.size(18.dp))
+                            if (isExportingPdf) {
+                                CircularProgressIndicator(
+                                    color = DagusNavy,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            } else {
+                                Icon(
+                                    Icons.Rounded.Download,
+                                    contentDescription = "Descargar PDF",
+                                    tint = DagusNavy,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                             Spacer(Modifier.width(6.dp))
-                            Text("Formato A4", color = DagusNavy, maxLines = 1)
+                            Text("Descargar PDF", color = DagusNavy, maxLines = 1)
                         }
                     }
 
+                    // Row 2: Compartir / Enviar a Ticketera (RawBT / WhatsApp PDF)
+                    OutlinedButton(
+                        onClick = {
+                            if (isExportingPdf) return@OutlinedButton
+                            isExportingPdf = true
+                            coroutineScope.launch {
+                                val res = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        ReceiptPrintService.exportReceiptPdf(
+                                            context = context,
+                                            saleWithItems = saleWithItems,
+                                            settings = settings,
+                                            format = previewMode
+                                        )
+                                    }
+                                }
+                                isExportingPdf = false
+                                res.onSuccess { pdf ->
+                                    lastExportedPdf = pdf
+                                    statusBanner = "PDF (${pdf.format.label}) listo para enviar a RawBT / WhatsApp."
+                                    runCatching {
+                                        context.startActivity(
+                                            ReceiptPrintService.buildSharePdfIntent(
+                                                uri = pdf.shareUri,
+                                                saleWithItems = saleWithItems,
+                                                format = previewMode
+                                            )
+                                        )
+                                    }.onFailure {
+                                        Toast.makeText(
+                                            context,
+                                            "No se pudo abrir el selector para compartir PDF.",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                }.onFailure { err ->
+                                    val msg = "Error al preparar PDF: ${err.localizedMessage ?: "intenta de nuevo"}"
+                                    statusBanner = msg
+                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        },
+                        enabled = !isExportingPdf,
+                        border = BorderStroke(1.5.dp, DagusNavy),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("share_rawbt_pdf_button")
+                    ) {
+                        Icon(
+                            Icons.Rounded.Share,
+                            contentDescription = "Compartir o enviar a RawBT",
+                            tint = DagusNavy,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Compartir / RawBT (${previewMode.label} PDF)",
+                            color = DagusNavy,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
+                        )
+                    }
+
+                    // Row 3: WhatsApp text / webhook deep-link
                     Button(
                         onClick = {
                             if (settings.whatsappApiUrl.isNotBlank()) {
@@ -354,194 +521,282 @@ private fun Thermal80mmPreviewCard(
     }
     val payLabel = runCatching { PaymentMethod.valueOf(s.paymentMethod).label }.getOrDefault(s.paymentMethod)
 
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = Color(0xFFFFFEF8),
-        border = BorderStroke(1.dp, Color(0xFFD5DCE2)),
-        modifier = Modifier.fillMaxWidth()
+    // Crisp pure-black (#000000) Sans-Serif typography matching 80mm thermal print & PDF
+    val pureBlack = Color.Black
+    val ticketBaseStyle = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontSize = 13.sp,
+        lineHeight = 18.sp,
+        color = pureBlack
+    )
+    val ticketLabelBoldStyle = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontSize = 14.sp,
+        lineHeight = 19.sp,
+        fontWeight = FontWeight.Bold,
+        color = pureBlack
+    )
+    val ticketTitleStyle = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontSize = 17.sp,
+        lineHeight = 22.sp,
+        fontWeight = FontWeight.Bold,
+        color = pureBlack
+    )
+    val ticketDocNumberStyle = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontSize = 15.sp,
+        lineHeight = 20.sp,
+        fontWeight = FontWeight.Bold,
+        color = pureBlack
+    )
+
+    @Composable
+    fun LabeledInfoRow(label: String, value: String) {
+        Text(
+            text = buildAnnotatedString {
+                withStyle(SpanStyle(fontSize = 14.sp, fontWeight = FontWeight.Bold, color = pureBlack)) {
+                    append("$label ")
+                }
+                withStyle(SpanStyle(fontSize = 13.sp, fontWeight = FontWeight.Normal, color = pureBlack)) {
+                    append(value)
+                }
+            },
+            style = ticketBaseStyle
+        )
+    }
+
+    // Centered 74mm-proportion thermal roll preview inside 80mm frame
+    Box(
+        modifier = Modifier.fillMaxWidth(),
+        contentAlignment = Alignment.Center
     ) {
-        Column(
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = Color.White,
+            border = BorderStroke(1.dp, Color(0xFFCBD5E1)),
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+                .widthIn(max = 330.dp)
+                .testTag("thermal_80mm_preview_card")
         ) {
-            if (logoModel != null) {
-                Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    AsyncImage(
-                        model = logoModel,
-                        contentDescription = "Logo del comercio",
-                        contentScale = ContentScale.Fit,
-                        colorFilter = grayscaleFilter,
-                        modifier = Modifier
-                            .height(52.dp)
-                            .fillMaxWidth(0.55f)
-                            .padding(bottom = 4.dp)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                if (logoModel != null) {
+                    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        AsyncImage(
+                            model = logoModel,
+                            contentDescription = "Logo del comercio",
+                            contentScale = ContentScale.Fit,
+                            colorFilter = grayscaleFilter,
+                            modifier = Modifier
+                                .height(54.dp)
+                                .fillMaxWidth(0.6f)
+                                .padding(bottom = 4.dp)
+                        )
+                    }
+                }
+                Text(
+                    text = settings.tradeName,
+                    style = ticketTitleStyle,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (settings.razonSocial.isNotBlank() && !settings.razonSocial.equals(settings.tradeName, ignoreCase = true)) {
+                    Text(
+                        text = settings.razonSocial,
+                        style = ticketLabelBoldStyle,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth()
                     )
                 }
-            }
-            Text(
-                text = settings.tradeName,
-                style = MaterialTheme.typography.titleLarge.copy(fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold),
-                textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth()
-            )
-            if (settings.razonSocial.isNotBlank() && !settings.razonSocial.equals(settings.tradeName, ignoreCase = true)) {
                 Text(
-                    text = settings.razonSocial,
-                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMono, fontWeight = FontWeight.SemiBold),
+                    text = "RUC: ${settings.ruc}",
+                    style = ticketLabelBoldStyle,
                     textAlign = TextAlign.Center,
                     modifier = Modifier.fillMaxWidth()
                 )
-            }
-            Text(
-                text = "RUC: ${settings.ruc}\n${settings.address}",
-                style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono),
-                textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth()
-            )
-            HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp), color = Color(0xFF94A3B8))
-            Text(
-                text = "${s.documentTypeLabel}\n${s.fullNumber}",
-                style = MaterialTheme.typography.titleSmall.copy(fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold),
-                textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth()
-            )
-            if (docType == PosDocumentType.COTIZACION && notesMeta.validityDays != null) {
                 Text(
-                    text = "VALIDEZ: ${notesMeta.validityDays} DÍA(S)",
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold),
+                    text = settings.address,
+                    style = ticketBaseStyle,
                     textAlign = TextAlign.Center,
-                    color = AmberOnContainer,
                     modifier = Modifier.fillMaxWidth()
                 )
-            }
-            HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp), color = Color(0xFF94A3B8))
-            Text("FECHA:   $dateStr", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
-            Text("CAJERO:  ${s.attendedBy}", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
-            Text("CLIENTE: ${s.customerName}", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
-            if (s.customerDocNumber.isNotBlank()) {
-                Text("${s.customerDocType}:     ${s.customerDocNumber}", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
-            }
-            if (s.customerAddress.isNotBlank()) {
-                Text("DIR:     ${s.customerAddress}", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
-            }
-            notesMeta.dispatchGuide?.let { dg ->
-                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp), color = Color(0xFF94A3B8))
-                Text("TRASLADO: ${dg.motivoTraslado}", style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold))
-                if (dg.puntoPartida.isNotBlank()) Text("PARTIDA:  ${dg.puntoPartida}", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
-                if (dg.puntoLlegada.isNotBlank()) Text("LLEGADA:  ${dg.puntoLlegada}", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
-                if (dg.placaVehiculo.isNotBlank()) Text("PLACA:    ${dg.placaVehiculo}", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
-                if (dg.conductorDocLicencia.isNotBlank()) Text("CHOF./LIC:${dg.conductorDocLicencia}", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
-                if (dg.pesoBrutoTotalKgm.isNotBlank()) Text("PESO:     ${dg.pesoBrutoTotalKgm} KGM", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
-            }
-            HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp), color = Color(0xFF94A3B8))
 
-            saleWithItems.items.forEach { item ->
-                val unitShort = SunatUnits.byCode(item.unitCode).shortLabel
-                val varLabel = if (!item.variantName.isNullOrBlank()) " (${item.variantName})" else ""
-                val itemTax = TaxAffectation.fromCode(item.taxType)
-                val taxSuffix = if (itemTax != TaxAffectation.GRAVADO) " [${itemTax.shortLabel}]" else ""
+                HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp), thickness = 1.dp, color = pureBlack)
+
                 Text(
-                    text = "${item.description}$varLabel$taxSuffix",
-                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold)
+                    text = s.documentTypeLabel,
+                    style = ticketLabelBoldStyle,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
                 )
+                Text(
+                    text = s.fullNumber,
+                    style = ticketDocNumberStyle,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (docType == PosDocumentType.COTIZACION && notesMeta.validityDays != null) {
+                    Text(
+                        text = "VALIDEZ: ${notesMeta.validityDays} DÍA(S)",
+                        style = ticketLabelBoldStyle,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp), thickness = 1.dp, color = pureBlack)
+
+                LabeledInfoRow("FECHA:", dateStr)
+                LabeledInfoRow("ATENDIDO POR:", s.attendedBy)
+                LabeledInfoRow("CLIENTE:", s.customerName)
+                if (s.customerDocNumber.isNotBlank()) {
+                    LabeledInfoRow("${s.customerDocType}:", s.customerDocNumber)
+                }
+                if (s.customerAddress.isNotBlank()) {
+                    LabeledInfoRow("DIR:", s.customerAddress)
+                }
+
+                notesMeta.dispatchGuide?.let { dg ->
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp), thickness = 1.dp, color = pureBlack)
+                    Text("DATOS DE TRASLADO:", style = ticketLabelBoldStyle)
+                    LabeledInfoRow("MOTIVO:", dg.motivoTraslado)
+                    if (dg.puntoPartida.isNotBlank()) LabeledInfoRow("PARTIDA:", dg.puntoPartida)
+                    if (dg.puntoLlegada.isNotBlank()) LabeledInfoRow("LLEGADA:", dg.puntoLlegada)
+                    if (dg.placaVehiculo.isNotBlank()) LabeledInfoRow("PLACA:", dg.placaVehiculo)
+                    if (dg.conductorDocLicencia.isNotBlank()) LabeledInfoRow("CONDUCTOR:", dg.conductorDocLicencia)
+                    if (dg.pesoBrutoTotalKgm.isNotBlank()) LabeledInfoRow("PESO BRUTO:", "${dg.pesoBrutoTotalKgm} KGM")
+                }
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp), thickness = 1.dp, color = pureBlack)
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text(
-                        text = "${formatQty(item.quantity)} $unitShort x ${settings.currencySymbol} ${formatMoney(item.appliedUnitPrice)}",
-                        style = MaterialTheme.typography.bodySmall.copy(
-                            fontFamily = JetBrainsMono,
-                            color = if (item.isPriceEdited) AmberWarning else Color(0xFF334155)
-                        )
-                    )
-                    Text(
-                        text = "${settings.currencySymbol} ${formatMoney(item.subtotal)}",
-                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold)
-                    )
+                    Text("CANT / DETALLE", style = ticketLabelBoldStyle)
+                    Text("SUBTOT", style = ticketLabelBoldStyle)
                 }
-                Spacer(Modifier.height(2.dp))
-            }
+                HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp), thickness = 1.dp, color = pureBlack)
 
-            HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp), color = Color(0xFF94A3B8))
-            if (breakdown.opGravada > 0.0) {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("OP. GRAVADA:", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
-                    Text("${settings.currencySymbol} ${formatMoney(breakdown.opGravada)}", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
-                }
-            }
-            if (breakdown.opExonerada > 0.0) {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("OP. EXONERADA:", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
-                    Text("${settings.currencySymbol} ${formatMoney(breakdown.opExonerada)}", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
-                }
-            }
-            if (breakdown.opInafecta > 0.0) {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("OP. INAFECTA:", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
-                    Text("${settings.currencySymbol} ${formatMoney(breakdown.opInafecta)}", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
-                }
-            }
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("I.G.V. (18%):", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
-                Text("${settings.currencySymbol} ${formatMoney(breakdown.igvAmount)}", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
-            }
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("TOTAL:", style = MaterialTheme.typography.titleMedium.copy(fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold))
-                Text(
-                    "${settings.currencySymbol} ${formatMoney(s.totalAmount)}",
-                    style = MaterialTheme.typography.titleMedium.copy(fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold),
-                    color = EmeraldPrimary
-                )
-            }
-            if (docType != PosDocumentType.COTIZACION && docType != PosDocumentType.GUIA_REMISION) {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("PAGO:", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
-                    Text(payLabel, style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
-                }
-                if (s.paymentMethod == PaymentMethod.EFECTIVO.name) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("RECIBIDO / VUELTO:", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
+                saleWithItems.items.forEach { item ->
+                    val unitShort = SunatUnits.byCode(item.unitCode).shortLabel
+                    val varLabel = if (!item.variantName.isNullOrBlank()) " (${item.variantName})" else ""
+                    val itemTax = TaxAffectation.fromCode(item.taxType)
+                    val taxSuffix = if (itemTax != TaxAffectation.GRAVADO) " [${itemTax.shortLabel}]" else ""
+                    Text(
+                        text = "${item.description}$varLabel$taxSuffix",
+                        style = ticketLabelBoldStyle
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Text(
-                            "${settings.currencySymbol} ${formatMoney(s.amountReceived)} / ${settings.currencySymbol} ${formatMoney(s.changeGiven)}",
-                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono)
+                            text = "${formatQty(item.quantity)} $unitShort x ${settings.currencySymbol} ${formatMoney(item.appliedUnitPrice)}",
+                            style = ticketBaseStyle
+                        )
+                        Text(
+                            text = "${settings.currencySymbol} ${formatMoney(item.subtotal)}",
+                            style = ticketLabelBoldStyle
                         )
                     }
+                    Spacer(Modifier.height(3.dp))
                 }
-            }
-            Spacer(Modifier.height(6.dp))
-            notesMeta.sunatBilling?.takeIf { it.sunatAccepted }?.let { sb ->
-                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp), color = Color(0xFF94A3B8))
-                if (sb.cdrDescription.isNotBlank()) {
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp), thickness = 1.dp, color = pureBlack)
+
+                if (breakdown.opGravada > 0.0) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("OP. GRAVADA:", style = ticketLabelBoldStyle)
+                        Text("${settings.currencySymbol} ${formatMoney(breakdown.opGravada)}", style = ticketLabelBoldStyle)
+                    }
+                }
+                if (breakdown.opExonerada > 0.0) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("OP. EXONERADA:", style = ticketLabelBoldStyle)
+                        Text("${settings.currencySymbol} ${formatMoney(breakdown.opExonerada)}", style = ticketLabelBoldStyle)
+                    }
+                }
+                if (breakdown.opInafecta > 0.0) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("OP. INAFECTA:", style = ticketLabelBoldStyle)
+                        Text("${settings.currencySymbol} ${formatMoney(breakdown.opInafecta)}", style = ticketLabelBoldStyle)
+                    }
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("I.G.V. (18%):", style = ticketLabelBoldStyle)
+                    Text("${settings.currencySymbol} ${formatMoney(breakdown.igvAmount)}", style = ticketLabelBoldStyle)
+                }
+                Spacer(Modifier.height(2.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("TOTAL:", style = ticketTitleStyle)
                     Text(
-                        text = sb.cdrDescription,
-                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold),
-                        textAlign = TextAlign.Center,
-                        color = EmeraldPrimary,
-                        modifier = Modifier.fillMaxWidth()
+                        text = "${settings.currencySymbol} ${formatMoney(s.totalAmount)}",
+                        style = ticketTitleStyle
                     )
                 }
-                if (sb.hash.isNotBlank()) {
-                    Text(
-                        text = "HASH: ${sb.hash}",
-                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono, fontSize = 10.sp),
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+
+                if (docType != PosDocumentType.COTIZACION && docType != PosDocumentType.GUIA_REMISION) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("PAGO:", style = ticketLabelBoldStyle)
+                        Text(payLabel, style = ticketBaseStyle)
+                    }
+                    if (s.paymentMethod == PaymentMethod.EFECTIVO.name) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("RECIBIDO / VUELTO:", style = ticketLabelBoldStyle)
+                            Text(
+                                text = "${settings.currencySymbol} ${formatMoney(s.amountReceived)} / ${settings.currencySymbol} ${formatMoney(s.changeGiven)}",
+                                style = ticketLabelBoldStyle
+                            )
+                        }
+                    }
                 }
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp), thickness = 1.dp, color = pureBlack)
+
+                notesMeta.sunatBilling?.takeIf { it.sunatAccepted }?.let { sb ->
+                    if (sb.cdrDescription.isNotBlank()) {
+                        Text(
+                            text = sb.cdrDescription,
+                            style = ticketLabelBoldStyle,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    if (sb.hash.isNotBlank()) {
+                        Text(
+                            text = "HASH: ${sb.hash}",
+                            style = ticketBaseStyle.copy(fontSize = 12.sp, lineHeight = 16.sp),
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    Spacer(Modifier.height(4.dp))
+                }
+                Text(
+                    text = when (docType) {
+                        PosDocumentType.COTIZACION -> "Cotización informativa — no válida como comprobante tributario"
+                        PosDocumentType.GUIA_REMISION -> "Documento de control de traslado — ${settings.tradeName}"
+                        else -> "Documento emitido por ${settings.tradeName} POS"
+                    },
+                    style = ticketBaseStyle,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text(
+                    text = "¡Gracias por su preferencia!",
+                    style = ticketLabelBoldStyle,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
-            Text(
-                text = when (docType) {
-                    PosDocumentType.COTIZACION -> "Cotización informativa — no válida como comprobante tributario"
-                    PosDocumentType.GUIA_REMISION -> "Documento de control de traslado — ${settings.tradeName}"
-                    else -> "¡Gracias por su compra en ${settings.tradeName}!"
-                },
-                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono),
-                textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth()
-            )
         }
     }
 }

@@ -19,12 +19,18 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import android.widget.Toast
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Print
 import androidx.compose.material.icons.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material3.CircularProgressIndicator
@@ -33,19 +39,26 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -55,6 +68,9 @@ import com.example.dagus.data.model.PosDocumentType
 import com.example.dagus.data.model.SaleWithItems
 import com.example.dagus.data.model.formatMoney
 import com.example.dagus.data.service.ApisPeruBillingService
+import com.example.dagus.data.service.ReceiptPdfResult
+import com.example.dagus.data.service.ReceiptPrintFormat
+import com.example.dagus.data.service.ReceiptPrintService
 import com.example.dagus.ui.components.DagusGradientHeader
 import com.example.dagus.ui.viewmodel.AuthSessionState
 import com.example.ui.theme.AmberContainer
@@ -62,6 +78,7 @@ import com.example.ui.theme.AmberOnContainer
 import com.example.ui.theme.DagusCardGradient
 import com.example.ui.theme.DagusEmeraldGradient
 import com.example.ui.theme.DagusNavy
+import com.example.ui.theme.DagusSky
 import com.example.ui.theme.DagusSkySoft
 import com.example.ui.theme.EmeraldContainer
 import com.example.ui.theme.EmeraldOnContainer
@@ -69,6 +86,9 @@ import com.example.ui.theme.EmeraldPrimary
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.RedContainer
 import com.example.ui.theme.RedCritical
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -84,8 +104,13 @@ fun SalesHistoryScreen(
     onRetrySunat: (SaleWithItems) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     var search by remember { mutableStateOf("") }
     var selectedDocFilter by remember { mutableStateOf<PosDocumentType?>(null) }
+    var pdfFormat by remember { mutableStateOf(ReceiptPrintFormat.THERMAL_80MM) }
+    var busyPdfSaleId by remember { mutableStateOf<Long?>(null) }
+    var lastDownloadedPdf by remember { mutableStateOf<ReceiptPdfResult?>(null) }
 
     val filteredSales = remember(snapshot.sales, search, selectedDocFilter) {
         val q = search.trim().lowercase()
@@ -202,6 +227,98 @@ fun SalesHistoryScreen(
             }
         }
 
+        // PDF / Print Size Selector (Ticket 80mm vs Hoja A4) for quick exports from History
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "Formato PDF:",
+                style = MaterialTheme.typography.labelMedium,
+                color = DagusNavy,
+                fontWeight = FontWeight.SemiBold
+            )
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.weight(1f)) {
+                SegmentedButton(
+                    selected = pdfFormat == ReceiptPrintFormat.THERMAL_80MM,
+                    onClick = { pdfFormat = ReceiptPrintFormat.THERMAL_80MM },
+                    shape = SegmentedButtonDefaults.itemShape(0, 2),
+                    icon = { Icon(Icons.Rounded.ReceiptLong, null, modifier = Modifier.size(15.dp)) },
+                    modifier = Modifier.testTag("history_pdf_format_80mm")
+                ) {
+                    Text("Ticket 80mm", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                }
+                SegmentedButton(
+                    selected = pdfFormat == ReceiptPrintFormat.SHEET_A4,
+                    onClick = { pdfFormat = ReceiptPrintFormat.SHEET_A4 },
+                    shape = SegmentedButtonDefaults.itemShape(1, 2),
+                    icon = { Icon(Icons.Rounded.Description, null, modifier = Modifier.size(15.dp)) },
+                    modifier = Modifier.testTag("history_pdf_format_a4")
+                ) {
+                    Text("Hoja A4", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                }
+            }
+        }
+
+        // Confirmation banner with "Abrir PDF" action after downloading
+        lastDownloadedPdf?.let { pdf ->
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = EmeraldContainer,
+                border = BorderStroke(1.dp, EmeraldPrimary.copy(alpha = 0.4f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 4.dp)
+                    .testTag("history_pdf_saved_banner")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "PDF guardado (${pdf.format.label})",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = EmeraldOnContainer
+                        )
+                        Text(
+                            text = pdf.savedLocationLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = DagusNavy
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(ReceiptPrintService.buildOpenPdfIntent(pdf.shareUri))
+                            }.onFailure {
+                                Toast.makeText(context, "No se encontró un visor PDF instalado.", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        border = BorderStroke(1.dp, DagusNavy),
+                        modifier = Modifier.testTag("history_open_pdf_button")
+                    ) {
+                        Icon(Icons.Rounded.OpenInNew, contentDescription = "Abrir PDF", tint = DagusNavy, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Abrir", color = DagusNavy, style = MaterialTheme.typography.labelSmall)
+                    }
+                    IconButton(
+                        onClick = { lastDownloadedPdf = null },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Cerrar aviso", tint = DagusNavy, modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+        }
+
         OutlinedTextField(
             value = search,
             onValueChange = { search = it },
@@ -242,7 +359,80 @@ fun SalesHistoryScreen(
                         saleWithItems = saleWithItems,
                         currency = snapshot.settings.currencySymbol,
                         isSendingSunat = saleWithItems.sale.id in sendingSunatSaleIds,
+                        isBusyPdf = busyPdfSaleId == saleWithItems.sale.id,
                         onOpen = { onOpenReceipt(saleWithItems) },
+                        onDownloadPdf = {
+                            if (busyPdfSaleId != null) return@SaleHistoryCard
+                            busyPdfSaleId = saleWithItems.sale.id
+                            coroutineScope.launch {
+                                val res = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        ReceiptPrintService.exportReceiptPdf(
+                                            context = context,
+                                            saleWithItems = saleWithItems,
+                                            settings = snapshot.settings,
+                                            format = pdfFormat
+                                        )
+                                    }
+                                }
+                                busyPdfSaleId = null
+                                res.onSuccess { pdf ->
+                                    lastDownloadedPdf = pdf
+                                    Toast.makeText(
+                                        context,
+                                        "PDF guardado en ${pdf.savedLocationLabel}",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }.onFailure { err ->
+                                    Toast.makeText(
+                                        context,
+                                        "Error al generar PDF: ${err.localizedMessage ?: "intenta de nuevo"}",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            }
+                        },
+                        onSharePdfRawBt = {
+                            if (busyPdfSaleId != null) return@SaleHistoryCard
+                            busyPdfSaleId = saleWithItems.sale.id
+                            coroutineScope.launch {
+                                val res = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        ReceiptPrintService.exportReceiptPdf(
+                                            context = context,
+                                            saleWithItems = saleWithItems,
+                                            settings = snapshot.settings,
+                                            format = pdfFormat
+                                        )
+                                    }
+                                }
+                                busyPdfSaleId = null
+                                res.onSuccess { pdf ->
+                                    lastDownloadedPdf = pdf
+                                    runCatching {
+                                        context.startActivity(
+                                            ReceiptPrintService.buildSharePdfIntent(
+                                                uri = pdf.shareUri,
+                                                saleWithItems = saleWithItems,
+                                                format = pdfFormat
+                                            )
+                                        )
+                                    }.onFailure {
+                                        Toast.makeText(
+                                            context,
+                                            "No se pudo abrir el selector para compartir PDF.",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                }.onFailure { err ->
+                                    Toast.makeText(
+                                        context,
+                                        "Error al preparar PDF: ${err.localizedMessage ?: "intenta de nuevo"}",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            }
+                        },
                         onConvertQuote = { targetDoc -> onConvertQuote(saleWithItems, targetDoc) },
                         onRetrySunat = { onRetrySunat(saleWithItems) }
                     )
@@ -258,7 +448,10 @@ private fun SaleHistoryCard(
     saleWithItems: SaleWithItems,
     currency: String,
     isSendingSunat: Boolean,
+    isBusyPdf: Boolean,
     onOpen: () -> Unit,
+    onDownloadPdf: () -> Unit,
+    onSharePdfRawBt: () -> Unit,
     onConvertQuote: (PosDocumentType) -> Unit,
     onRetrySunat: () -> Unit
 ) {
@@ -563,13 +756,56 @@ private fun SaleHistoryCard(
 
                     Surface(
                         shape = RoundedCornerShape(10.dp),
-                        color = DagusNavy
+                        color = DagusSkySoft,
+                        border = BorderStroke(1.dp, DagusSky.copy(alpha = 0.5f)),
+                        modifier = Modifier
+                            .clickable(enabled = !isBusyPdf, onClick = onDownloadPdf)
+                            .testTag("history_download_pdf_${s.fullNumber}")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp)
+                        ) {
+                            if (isBusyPdf) {
+                                CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(14.dp), color = DagusNavy)
+                            } else {
+                                Icon(Icons.Rounded.Download, contentDescription = "Descargar PDF", tint = DagusNavy, modifier = Modifier.size(15.dp))
+                            }
+                            Spacer(Modifier.width(4.dp))
+                            Text("PDF", style = MaterialTheme.typography.labelMedium, color = DagusNavy, fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = EmeraldContainer,
+                        border = BorderStroke(1.dp, EmeraldPrimary.copy(alpha = 0.4f)),
+                        modifier = Modifier
+                            .clickable(enabled = !isBusyPdf, onClick = onSharePdfRawBt)
+                            .testTag("history_share_pdf_${s.fullNumber}")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp)
+                        ) {
+                            Icon(Icons.Rounded.Share, contentDescription = "Compartir o RawBT", tint = EmeraldOnContainer, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("RawBT", style = MaterialTheme.typography.labelMedium, color = EmeraldOnContainer, fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = DagusNavy,
+                        modifier = Modifier
+                            .clickable(onClick = onOpen)
+                            .testTag("history_open_receipt_${s.fullNumber}")
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
                         ) {
-                            Icon(Icons.Rounded.Print, null, tint = Color.White, modifier = Modifier.size(15.dp))
+                            Icon(Icons.Rounded.Print, contentDescription = "Ver e imprimir", tint = Color.White, modifier = Modifier.size(15.dp))
                             Spacer(Modifier.width(5.dp))
                             Text("Ver / Imp.", style = MaterialTheme.typography.labelMedium, color = Color.White)
                         }

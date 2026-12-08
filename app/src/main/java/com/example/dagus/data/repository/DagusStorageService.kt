@@ -29,6 +29,7 @@ import com.example.dagus.data.model.StockAlertSummary
 import com.example.dagus.data.model.StockStatus
 import com.example.dagus.data.model.SunatBillingResult
 import com.example.dagus.data.model.SunatTaxCalculator
+import com.example.dagus.data.model.SunatUnits
 import com.example.dagus.data.model.TaxAffectation
 import com.example.dagus.data.model.UserRole
 import com.example.dagus.data.model.computeExpiryStatus
@@ -94,6 +95,7 @@ interface DagusStorageService {
         sunatCondicion: String,
         whatsapp: String
     )
+    suspend fun deleteCustomer(docNumber: String)
 
     // Catalog & Inventory
     suspend fun saveCategory(name: String, iconKey: String = "store"): Long
@@ -299,15 +301,17 @@ class RoomDagusStorageService(
             dao.observeSettings(),
             catalogFlow,
             salesFlow,
-            dao.observeUsers()
-        ) { settings, catalogTriple, sales, users ->
+            dao.observeUsers(),
+            dao.observeCustomers()
+        ) { settings, catalogTriple, sales, users, customers ->
             PosDashboardSnapshot(
                 settings = settings ?: StoreSettingsEntity(),
                 categories = catalogTriple.first,
                 products = catalogTriple.second,
                 sales = sales,
                 alerts = catalogTriple.third,
-                users = users
+                users = users,
+                customers = customers
             )
         }
     }
@@ -579,6 +583,13 @@ class RoomDagusStorageService(
             recordKey = merged.docNumber,
             payloadJson = cloudSync.customerToJson(merged).toString()
         )
+    }
+
+    override suspend fun deleteCustomer(docNumber: String) {
+        val clean = docNumber.filter { it.isDigit() }
+        if (clean.isEmpty()) return
+        dao.deleteCustomerByDocNumber(clean)
+        pushOrQueueDelete(SupabaseCloudService.TABLE_CUSTOMERS, "doc_number", clean)
     }
 
     override suspend fun saveCategory(name: String, iconKey: String): Long {
@@ -947,8 +958,13 @@ class RoomDagusStorageService(
         notes: String
     ): SaleWithItems {
         val cleanDocDigits = customerDocNumber.filter { it.isDigit() }
-        if (documentType == PosDocumentType.FACTURA && cleanDocDigits.length != 11) {
-            throw IllegalArgumentException("Para emitir una Factura el cliente debe tener RUC de 11 dígitos.")
+        if (documentType == PosDocumentType.FACTURA) {
+            if (cleanDocDigits.length != 11) {
+                throw IllegalArgumentException("Para emitir una Factura el cliente debe tener RUC de 11 dígitos.")
+            }
+            if (customerAddress.trim().isEmpty()) {
+                throw IllegalArgumentException("Para emitir una Factura la Dirección Fiscal es obligatoria.")
+            }
         }
 
         val currentSettings = dao.getSettings() ?: StoreSettingsEntity()
@@ -1037,7 +1053,7 @@ class RoomDagusStorageService(
                 variantId = item.variantId,
                 description = item.description,
                 variantName = item.variantName,
-                unitCode = item.unitCode,
+                unitCode = SunatUnits.normalizeSunatUnitCode(item.unitCode, item.isService),
                 quantity = item.quantity,
                 catalogUnitPrice = item.catalogUnitPrice,
                 appliedUnitPrice = item.appliedUnitPrice,
@@ -1073,6 +1089,26 @@ class RoomDagusStorageService(
         }
 
         val savedSale = saleEntity.copy(id = saleId)
+
+        // Automatically persist & sync customer (DNI 8 / RUC 11) to `clientes` table on sale confirmation
+        val trimmedName = customerName.trim()
+        if ((cleanDocDigits.length == 8 || cleanDocDigits.length == 11) &&
+            trimmedName.isNotEmpty() &&
+            !trimmedName.equals("CLIENTE VARIOS", ignoreCase = true)
+        ) {
+            val existingCustomer = dao.getCustomerByDocNumber(cleanDocDigits)
+            val resolvedDocType = if (cleanDocDigits.length == 11) CustomerDocType.RUC else CustomerDocType.DNI
+            saveCachedCustomer(
+                docType = resolvedDocType,
+                docNumber = cleanDocDigits,
+                fullName = trimmedName,
+                address = customerAddress.trim().ifEmpty { existingCustomer?.address.orEmpty() },
+                sunatEstado = existingCustomer?.sunatEstado.orEmpty(),
+                sunatCondicion = existingCustomer?.sunatCondicion.orEmpty(),
+                whatsapp = customerWhatsapp.trim().ifEmpty { existingCustomer?.whatsapp.orEmpty() }
+            )
+        }
+
         // Push sale + deducted stock batches to Supabase (or queue automatically if offline)
         pushOrQueueUpsert(
             table = SupabaseCloudService.TABLE_SALES,
@@ -1131,7 +1167,12 @@ class RoomDagusStorageService(
             return saleWithItems
         }
         val settings = dao.getSettings() ?: StoreSettingsEntity()
-        val result = apisPeruBilling.sendDocument(saleWithItems, settings)
+        val serviceProductIds = dao.getAllProducts()
+            .asSequence()
+            .filter { it.isService }
+            .map { it.id }
+            .toSet()
+        val result = apisPeruBilling.sendDocument(saleWithItems, settings, serviceProductIds)
         return updateSaleSunatResult(saleWithItems.sale.id, result) ?: saleWithItems
     }
 

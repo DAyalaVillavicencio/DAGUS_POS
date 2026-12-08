@@ -10,6 +10,7 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.dagus.data.local.CustomerCacheEntity
 import com.example.dagus.data.local.DagusDatabase
 import com.example.dagus.data.local.PosUserEntity
 import com.example.dagus.data.local.ProductEntity
@@ -796,7 +797,9 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
     fun updateCustomerDocNumber(value: String) {
         val clean = value.filter { ch -> ch.isDigit() }.take(11)
         _cartState.update { current ->
+            val isFactura = current.documentType == PosDocumentType.FACTURA
             val detectedType = when {
+                isFactura -> CustomerDocType.RUC
                 clean.isEmpty() -> CustomerDocType.SIN_DOCUMENTO
                 clean.length == 8 -> CustomerDocType.DNI
                 clean.length == 11 -> CustomerDocType.RUC
@@ -816,7 +819,13 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         autoLookupJob?.cancel()
-        if (clean.length == 8 || clean.length == 11) {
+        val isFactura = _cartState.value.documentType == PosDocumentType.FACTURA
+        val shouldAutoLookup = if (isFactura) {
+            clean.length == 11
+        } else {
+            clean.length == 8 || clean.length == 11
+        }
+        if (shouldAutoLookup) {
             // Brief debounce at 8 digits allows continuing to type an 11-digit RUC without firing a premature DNI lookup
             val delayMs = if (clean.length == 8) 650L else 220L
             autoLookupJob = viewModelScope.launch {
@@ -825,6 +834,168 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
                     lookupCustomerApi(forceRefresh = false)
                 }
             }
+        }
+    }
+
+    fun selectCustomerForPos(customer: CustomerCacheEntity) {
+        autoLookupJob?.cancel()
+        val clean = customer.docNumber.filter { it.isDigit() }
+        val resolvedType = when (clean.length) {
+            11 -> CustomerDocType.RUC
+            8 -> CustomerDocType.DNI
+            else -> CustomerDocType.SIN_DOCUMENTO
+        }
+        _cartState.update { current ->
+            val nextPosDoc = if (current.documentType == PosDocumentType.FACTURA && resolvedType != CustomerDocType.RUC) {
+                PosDocumentType.BOLETA
+            } else {
+                current.documentType
+            }
+            current.copy(
+                documentType = nextPosDoc,
+                docType = resolvedType,
+                docNumber = clean,
+                customerName = customer.fullName,
+                customerAddress = customer.address,
+                customerWhatsapp = customer.whatsapp,
+                sunatEstado = customer.sunatEstado,
+                sunatCondicion = customer.sunatCondicion,
+                customerFromCache = true,
+                lookupFeedback = "Cliente seleccionado desde registro",
+                lookupError = null
+            )
+        }
+        showToast("Cliente ${customer.fullName} cargado en POS")
+    }
+
+    fun clearCartCustomerToVarios() {
+        autoLookupJob?.cancel()
+        _cartState.update { current ->
+            if (current.documentType == PosDocumentType.FACTURA) {
+                current.copy(
+                    docType = CustomerDocType.RUC,
+                    docNumber = "",
+                    customerName = "",
+                    customerAddress = "",
+                    customerWhatsapp = "",
+                    sunatEstado = "",
+                    sunatCondicion = "",
+                    customerFromCache = false,
+                    lookupFeedback = null,
+                    lookupError = null
+                )
+            } else {
+                current.copy(
+                    docType = CustomerDocType.SIN_DOCUMENTO,
+                    docNumber = "",
+                    customerName = "",
+                    customerAddress = "",
+                    customerWhatsapp = "",
+                    sunatEstado = "",
+                    sunatCondicion = "",
+                    customerFromCache = false,
+                    lookupFeedback = null,
+                    lookupError = null
+                )
+            }
+        }
+    }
+
+    fun lookupCustomerForDirectory(
+        docNumber: String,
+        forceRefresh: Boolean = false,
+        onResult: (CustomerLookupResult) -> Unit
+    ) {
+        val clean = docNumber.filter { it.isDigit() }
+        val resolvedType = when (clean.length) {
+            8 -> CustomerDocType.DNI
+            11 -> CustomerDocType.RUC
+            else -> {
+                onResult(
+                    CustomerLookupResult(
+                        success = false,
+                        errorMessage = "Ingresa exactamente 8 dígitos (DNI) o 11 dígitos (RUC)."
+                    )
+                )
+                return
+            }
+        }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                if (!forceRefresh) {
+                    val cachedPair = runCatching { storage.getCachedCustomer(clean) }.getOrNull()
+                    if (cachedPair != null) {
+                        val (cached, sourceLabel) = cachedPair
+                        return@withContext CustomerLookupResult(
+                            success = true,
+                            name = cached.fullName,
+                            address = cached.address,
+                            sunatEstado = cached.sunatEstado,
+                            sunatCondicion = cached.sunatCondicion,
+                            whatsapp = cached.whatsapp,
+                            fromCache = true,
+                            sourceLabel = sourceLabel
+                        )
+                    }
+                }
+                integrations.lookupCustomerLive(
+                    docType = resolvedType,
+                    docNumber = clean,
+                    settings = snapshot.value.settings
+                )
+            }
+            onResult(result)
+        }
+    }
+
+    fun saveCustomerRecord(
+        docNumber: String,
+        fullName: String,
+        address: String,
+        sunatEstado: String = "",
+        sunatCondicion: String = "",
+        whatsapp: String = "",
+        onComplete: (Boolean, String) -> Unit = { _, _ -> }
+    ) {
+        val clean = docNumber.filter { it.isDigit() }
+        val cleanName = fullName.trim()
+        if (clean.length != 8 && clean.length != 11) {
+            val msg = "El documento debe tener 8 dígitos (DNI) u 11 dígitos (RUC)."
+            showToast(msg)
+            onComplete(false, msg)
+            return
+        }
+        if (cleanName.isEmpty()) {
+            val msg = "Ingresa el Nombre o Razón Social del cliente."
+            showToast(msg)
+            onComplete(false, msg)
+            return
+        }
+        val docType = if (clean.length == 11) CustomerDocType.RUC else CustomerDocType.DNI
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                storage.saveCachedCustomer(
+                    docType = docType,
+                    docNumber = clean,
+                    fullName = cleanName,
+                    address = address.trim(),
+                    sunatEstado = sunatEstado.trim(),
+                    sunatCondicion = sunatCondicion.trim(),
+                    whatsapp = whatsapp.trim()
+                )
+            }
+            val msg = "Cliente $cleanName guardado y sincronizado"
+            showToast(msg)
+            onComplete(true, msg)
+        }
+    }
+
+    fun deleteCustomerRecord(docNumber: String) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                storage.deleteCustomer(docNumber)
+            }
+            showToast("Cliente eliminado")
         }
     }
 
@@ -850,6 +1021,16 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
             else -> state.docType
         }
 
+        if (state.documentType == PosDocumentType.FACTURA && clean.length != 11) {
+            _cartState.update {
+                it.copy(
+                    docType = CustomerDocType.RUC,
+                    lookupError = "Para emitir Factura (F001), debes consultar un RUC válido de 11 dígitos.",
+                    lookupFeedback = null
+                )
+            }
+            return
+        }
         if (clean.isEmpty() || resolvedType == CustomerDocType.SIN_DOCUMENTO) {
             _cartState.update {
                 it.copy(
@@ -974,12 +1155,21 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
 
         val docType = state.documentType
         val cleanDigits = state.docNumber.filter { it.isDigit() }
-        if (docType == PosDocumentType.FACTURA && cleanDigits.length != 11) {
-            showToast("Para emitir Factura, ingresa un RUC válido de 11 dígitos.")
-            return
-        }
-        if (docType == PosDocumentType.FACTURA && state.customerName.isBlank()) {
-            showToast("Para emitir Factura, consulta o ingresa la Razón Social del cliente.")
+        if (docType == PosDocumentType.FACTURA) {
+            if (cleanDigits.length != 11) {
+                showToast("Para emitir Factura (F001), ingresa un RUC válido de 11 dígitos.")
+                return
+            }
+            if (state.customerName.isBlank()) {
+                showToast("Para emitir Factura (F001), consulta o ingresa la Razón Social del cliente.")
+                return
+            }
+            if (state.customerAddress.isBlank()) {
+                showToast("Para emitir Factura (F001), la Dirección Fiscal del cliente es obligatoria.")
+                return
+            }
+        } else if (cleanDigits.isNotEmpty() && cleanDigits.length != 8 && cleanDigits.length != 11) {
+            showToast("Ingresa un DNI de 8 dígitos, un RUC de 11 dígitos o deja vacío para Clientes Varios.")
             return
         }
         if (docType == PosDocumentType.GUIA_REMISION) {
