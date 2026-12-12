@@ -7,6 +7,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -14,10 +15,15 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -25,6 +31,8 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowDropDown
+import androidx.compose.material.icons.rounded.Calculate
 import androidx.compose.material.icons.rounded.Category
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -37,7 +45,6 @@ import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.TableChart
-import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -342,21 +349,47 @@ fun CatalogScreen(
                 .padding(horizontal = 14.dp, vertical = 10.dp)
         )
 
-        LazyColumn(
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-            modifier = Modifier.weight(1f)
+        BoxWithConstraints(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
         ) {
-            items(filtered, key = { it.product.id }) { item ->
-                CatalogProductRow(
-                    item = item,
-                    currency = snapshot.settings.currencySymbol,
-                    canManage = authState.isAdmin,
-                    onEdit = { editingProduct = item },
-                    onDelete = { viewModel.deleteProduct(item.product.id) }
-                )
+            if (maxWidth >= 680.dp) {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(2),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    gridItems(filtered, key = { it.product.id }) { item ->
+                        CatalogProductRow(
+                            item = item,
+                            currency = snapshot.settings.currencySymbol,
+                            canManage = authState.isAdmin,
+                            onEdit = { editingProduct = item },
+                            onDelete = { viewModel.deleteProduct(item.product.id) }
+                        )
+                    }
+                }
+            } else {
+                LazyColumn(
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    items(filtered, key = { it.product.id }) { item ->
+                        CatalogProductRow(
+                            item = item,
+                            currency = snapshot.settings.currencySymbol,
+                            canManage = authState.isAdmin,
+                            onEdit = { editingProduct = item },
+                            onDelete = { viewModel.deleteProduct(item.product.id) }
+                        )
+                    }
+                    item { Spacer(Modifier.height(20.dp)) }
+                }
             }
-            item { Spacer(Modifier.height(20.dp)) }
         }
     }
 
@@ -401,6 +434,7 @@ fun CatalogScreen(
     exportOutcome?.let { outcome ->
         AlertDialog(
             onDismissRequest = { exportOutcome = null },
+            modifier = Modifier.widthIn(max = 560.dp),
             title = { Text("Archivo Excel (.xlsx) Listo", color = DagusNavy, fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -441,6 +475,7 @@ fun CatalogScreen(
     importSummary?.let { summary ->
         AlertDialog(
             onDismissRequest = { importSummary = null },
+            modifier = Modifier.widthIn(max = 560.dp),
             title = { Text("Importación Excel Completada", color = DagusNavy, fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -611,6 +646,22 @@ private data class VariantDraft(
     val barcode: String = ""
 )
 
+internal fun calculateVariantConversionFactor(baseSizeInput: String, variantQtyInput: String): Double? {
+    val base = baseSizeInput.trim().replace(",", ".").toDoubleOrNull() ?: return null
+    val variant = variantQtyInput.trim().replace(",", ".").toDoubleOrNull() ?: return null
+    if (base <= 0.0 || variant <= 0.0) return null
+    val raw = variant / base
+    return kotlin.math.round(raw * 10_000.0) / 10_000.0
+}
+
+internal fun formatConversionFactor(factor: Double): String {
+    val rounded = kotlin.math.round(factor * 10_000.0) / 10_000.0
+    return String.format(java.util.Locale.US, "%.4f", rounded)
+        .trimEnd('0')
+        .trimEnd('.')
+        .ifEmpty { "0" }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ProductEditorDialog(
@@ -628,6 +679,7 @@ private fun ProductEditorDialog(
     var name by remember { mutableStateOf(existing?.product?.name.orEmpty()) }
     var barcode by remember { mutableStateOf(existing?.product?.barcode ?: initialBarcode) }
     var scannerTarget by remember { mutableStateOf<String?>(null) }
+    var calculatorVariantIndex by remember { mutableStateOf<Int?>(null) }
     var selectedCategoryId by remember {
         mutableStateOf(existing?.product?.categoryId ?: categories.firstOrNull()?.category?.id ?: 0L)
     }
@@ -712,8 +764,10 @@ private fun ProductEditorDialog(
             shape = RoundedCornerShape(22.dp),
             color = Color.White,
             modifier = Modifier
-                .fillMaxWidth(0.95f)
-                .padding(vertical = 14.dp)
+                .fillMaxWidth(0.94f)
+                .widthIn(max = 560.dp)
+                .imePadding()
+                .padding(vertical = 12.dp)
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 Row(
@@ -1060,11 +1114,14 @@ private fun ProductEditorDialog(
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth()
                                 )
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Box(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(modifier = Modifier.weight(0.95f)) {
                                         OutlinedButton(
                                             onClick = { unitDrop = true },
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 12.dp),
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .testTag("variant_unit_selector_$idx")
@@ -1089,21 +1146,45 @@ private fun ProductEditorDialog(
                                         }
                                     }
                                     OutlinedTextField(
-                                        value = draft.conversionFactor,
-                                        onValueChange = { variantDrafts[idx] = draft.copy(conversionFactor = it) },
-                                        label = { Text("Factor eq.") },
-                                        singleLine = true,
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    OutlinedTextField(
                                         value = draft.salePrice,
                                         onValueChange = { variantDrafts[idx] = draft.copy(salePrice = it) },
                                         label = { Text("Precio $currency") },
                                         singleLine = true,
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                        modifier = Modifier.weight(1.1f)
+                                        modifier = Modifier.weight(1.05f)
                                     )
+                                }
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OutlinedTextField(
+                                        value = draft.conversionFactor,
+                                        onValueChange = { variantDrafts[idx] = draft.copy(conversionFactor = it) },
+                                        label = { Text("Factor Conv.") },
+                                        singleLine = true,
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("variant_factor_input_$idx")
+                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = DagusNavy,
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .clickable { calculatorVariantIndex = idx }
+                                            .testTag("variant_factor_calc_button_$idx")
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Calculate,
+                                                contentDescription = "Calcular factor de conversión",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(22.dp)
+                                            )
+                                        }
+                                    }
                                 }
                                 OutlinedTextField(
                                     value = draft.barcode,
@@ -1177,7 +1258,7 @@ private fun ProductEditorDialog(
                             val normalizedBaseUnit = SunatUnits.normalizeSunatUnitCode(baseUnitCode, isService)
                             val validVariants = variantDrafts.mapNotNull { d ->
                                 val price = d.salePrice.replace(",", ".").toDoubleOrNull() ?: return@mapNotNull null
-                                val factor = d.conversionFactor.replace(",", ".").toDoubleOrNull()?.coerceAtLeast(0.001) ?: 1.0
+                                val factor = d.conversionFactor.replace(",", ".").toDoubleOrNull()?.coerceAtLeast(0.0001) ?: 1.0
                                 val normalizedVariantUnit = SunatUnits.normalizeSunatUnitCode(d.unitCode, isService)
                                 ProductVariantEntity(
                                     id = d.id,
@@ -1246,6 +1327,141 @@ private fun ProductEditorDialog(
             onDismiss = { scannerTarget = null }
         )
     }
+
+    calculatorVariantIndex?.let { targetIdx ->
+        if (targetIdx in variantDrafts.indices) {
+            ConversionFactorCalculatorDialog(
+                variantLabel = variantDrafts[targetIdx].name.ifBlank { "Opción #${targetIdx + 1}" },
+                onApply = { calculated ->
+                    val formatted = formatConversionFactor(calculated)
+                    variantDrafts[targetIdx] = variantDrafts[targetIdx].copy(conversionFactor = formatted)
+                    calculatorVariantIndex = null
+                },
+                onDismiss = { calculatorVariantIndex = null }
+            )
+        } else {
+            calculatorVariantIndex = null
+        }
+    }
+}
+
+@Composable
+private fun ConversionFactorCalculatorDialog(
+    variantLabel: String,
+    onApply: (Double) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var baseSizeText by remember { mutableStateOf("") }
+    var variantQtyText by remember { mutableStateOf("") }
+    val calculated = remember(baseSizeText, variantQtyText) {
+        calculateVariantConversionFactor(baseSizeText, variantQtyText)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        modifier = Modifier
+            .widthIn(max = 460.dp)
+            .imePadding(),
+        icon = {
+            Icon(
+                imageVector = Icons.Rounded.Calculate,
+                contentDescription = null,
+                tint = DagusNavy
+            )
+        },
+        title = {
+            Text(
+                text = "Calculadora de Factor Conv.",
+                color = DagusNavy,
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Variante: $variantLabel • Calcula automáticamente variante ÷ base (4 decimales).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = baseSizeText,
+                    onValueChange = { baseSizeText = it },
+                    label = { Text("Tamaño del saco/paquete base") },
+                    placeholder = { Text("ej. 50 (kg) o 24 (und)") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("calc_base_size_input")
+                )
+                OutlinedTextField(
+                    value = variantQtyText,
+                    onValueChange = { variantQtyText = it },
+                    label = { Text("Cantidad de esta variante") },
+                    placeholder = { Text("ej. 1 (kg) o 11.5 (arroba)") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("calc_variant_qty_input")
+                )
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (calculated != null) EmeraldContainer else DagusSkySoft,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("calc_result_preview")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        if (calculated != null) {
+                            Text(
+                                text = "Factor calculado (variante ÷ base):",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = EmeraldOnContainer
+                            )
+                            Text(
+                                text = formatConversionFactor(calculated),
+                                style = MaterialTheme.typography.titleLarge.copy(
+                                    fontFamily = JetBrainsMono,
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                color = EmeraldOnContainer
+                            )
+                        } else {
+                            Text(
+                                text = "Ingresa ambos valores mayores a 0 para calcular el factor.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = DagusNavy
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { calculated?.let(onApply) },
+                enabled = calculated != null,
+                colors = ButtonDefaults.buttonColors(containerColor = EmeraldPrimary),
+                modifier = Modifier.testTag("calc_apply_button")
+            ) {
+                Text("Insertar Factor")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancelar")
+            }
+        }
+    )
 }
 
 @Composable
@@ -1262,6 +1478,7 @@ private fun CategoryManagerDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier.widthIn(max = 560.dp).imePadding(),
         title = { Text("Categorías y Subcategorías", color = DagusNavy, fontWeight = FontWeight.Bold) },
         text = {
             Column(

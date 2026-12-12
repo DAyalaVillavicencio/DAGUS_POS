@@ -35,12 +35,16 @@ import com.example.dagus.data.model.UserRole
 import com.example.dagus.data.model.computeExpiryStatus
 import com.example.dagus.data.model.epochDayToday
 import com.example.dagus.data.model.parseDateToEpochDay
+import android.graphics.BitmapFactory
 import com.example.dagus.data.service.ApisPeruBillingService
 import com.example.dagus.data.service.ExcelImportSummary
 import com.example.dagus.data.service.ExcelProductRow
 import com.example.dagus.data.service.FullCloudSyncResult
+import com.example.dagus.data.service.GlobalSettingsRemoteRecord
+import com.example.dagus.data.service.GlobalSettingsUserDto
 import com.example.dagus.data.service.PasswordSecurity
 import com.example.dagus.data.service.SupabaseCloudService
+import com.example.dagus.data.service.SupabaseGlobalSettingsService
 import com.example.dagus.data.service.SupabaseSyncResult
 import com.example.dagus.data.service.SupabaseUsersSyncService
 import kotlinx.coroutines.flow.Flow
@@ -80,7 +84,9 @@ interface DagusStorageService {
     ): Result<Pair<PosUserEntity, String>>
 
     suspend fun deleteUser(userId: Long, currentUserId: Long): Result<String>
+    suspend fun pullUsersFromCloudForLogin(): SupabaseSyncResult
     suspend fun syncUsersWithSupabase(): SupabaseSyncResult
+    suspend fun syncGlobalSettingsWithSupabase(logoCacheFileOverride: File? = null): Boolean
     suspend fun syncAllWithSupabase(): FullCloudSyncResult
     fun observePendingSyncCount(): Flow<Int>
 
@@ -146,7 +152,7 @@ interface DagusStorageService {
     ): SaleWithItems
 
     suspend fun saveSettings(settings: StoreSettingsEntity)
-    suspend fun saveAndUploadStoreLogo(localPngPath: String): Result<String>
+    suspend fun saveAndUploadStoreLogo(localPngPath: String, logoBase64DataUri: String? = null): Result<String>
     suspend fun removeStoreLogo(): Boolean
     suspend fun sendSaleToSunat(saleWithItems: SaleWithItems): SaleWithItems
     suspend fun updateSaleSunatResult(saleId: Long, sunatResult: SunatBillingResult): SaleWithItems?
@@ -156,7 +162,9 @@ class RoomDagusStorageService(
     private val dao: DagusDao,
     private val supabaseUsersSync: SupabaseUsersSyncService = SupabaseUsersSyncService(),
     private val cloudSync: SupabaseCloudService = SupabaseCloudService(),
-    private val apisPeruBilling: ApisPeruBillingService = ApisPeruBillingService()
+    private val apisPeruBilling: ApisPeruBillingService = ApisPeruBillingService(),
+    private val globalSettingsSync: SupabaseGlobalSettingsService = SupabaseGlobalSettingsService(),
+    private val logoCacheFile: File? = null
 ) : DagusStorageService {
 
     override fun observePendingSyncCount(): Flow<Int> = dao.observePendingSyncCount()
@@ -214,7 +222,8 @@ class RoomDagusStorageService(
             )
         }
         runCatching { syncUsersWithSupabase() }
-        return cloudSync.fullSync(dao, settings)
+        val refreshedSettings = dao.getSettings() ?: settings
+        return cloudSync.fullSync(dao, refreshedSettings)
     }
 
     override suspend fun initializeIfNeeded() {
@@ -322,6 +331,7 @@ class RoomDagusStorageService(
             return Result.failure(IllegalArgumentException("Ingresa tu usuario y contraseña."))
         }
         val found = dao.getUserByUsername(cleanUser)
+            ?: dao.getAllUsers().firstOrNull { it.username.trim().equals(cleanUser, ignoreCase = true) }
             ?: return Result.failure(IllegalArgumentException("Usuario o contraseña incorrectos."))
 
         if (!PasswordSecurity.verifyPassword(plainPassword, found.passwordHash)) {
@@ -372,6 +382,13 @@ class RoomDagusStorageService(
         val saved = entity.copy(id = id)
         val settings = dao.getSettings() ?: StoreSettingsEntity()
         val syncRes = supabaseUsersSync.pushUpsertUser(saved, settings)
+        val globalSyncOk = pushUsersToGlobalSettings(
+            settings = settings,
+            plainPasswordsByUuidOrUsername = mapOf(
+                saved.uuid to plainPassword,
+                saved.username to plainPassword
+            )
+        )
         if (!syncRes.synced && cloudSync.isConfigured(settings)) {
             dao.enqueuePendingSync(
                 PendingSyncEntity(
@@ -382,7 +399,11 @@ class RoomDagusStorageService(
                 )
             )
         }
-        val msg = if (syncRes.synced) "Usuario creado y sincronizado con Supabase" else "Usuario creado localmente"
+        val msg = if (syncRes.synced || globalSyncOk) {
+            "Usuario creado y sincronizado con Supabase"
+        } else {
+            "Usuario creado localmente"
+        }
         return Result.success(saved to msg)
     }
 
@@ -439,6 +460,16 @@ class RoomDagusStorageService(
 
         val settings = dao.getSettings() ?: StoreSettingsEntity()
         val syncRes = supabaseUsersSync.pushUpsertUser(updated, settings)
+        val plainMap = if (!newPlainPassword.isNullOrEmpty()) {
+            mapOf(
+                updated.uuid to newPlainPassword,
+                updated.username to newPlainPassword
+            )
+        } else emptyMap()
+        val globalSyncOk = pushUsersToGlobalSettings(
+            settings = settings,
+            plainPasswordsByUuidOrUsername = plainMap
+        )
         if (!syncRes.synced && cloudSync.isConfigured(settings)) {
             dao.enqueuePendingSync(
                 PendingSyncEntity(
@@ -449,7 +480,11 @@ class RoomDagusStorageService(
                 )
             )
         }
-        val msg = if (syncRes.synced) "Usuario actualizado y sincronizado con Supabase" else "Usuario actualizado localmente"
+        val msg = if (syncRes.synced || globalSyncOk) {
+            "Usuario actualizado y sincronizado con Supabase"
+        } else {
+            "Usuario actualizado localmente"
+        }
         return Result.success(updated to msg)
     }
 
@@ -470,6 +505,7 @@ class RoomDagusStorageService(
         dao.deleteUserById(userId)
         val settings = dao.getSettings() ?: StoreSettingsEntity()
         val syncRes = supabaseUsersSync.pushDeleteUser(target.uuid, settings)
+        val globalSyncOk = pushUsersToGlobalSettings(settings = settings)
         if (!syncRes.synced && cloudSync.isConfigured(settings)) {
             dao.enqueuePendingSync(
                 PendingSyncEntity(
@@ -481,15 +517,125 @@ class RoomDagusStorageService(
             )
         }
         return Result.success(
-            if (syncRes.synced) "Usuario eliminado y sincronizado con Supabase"
+            if (syncRes.synced || globalSyncOk) "Usuario eliminado y sincronizado con Supabase"
             else "Usuario eliminado. Cupo liberado."
         )
     }
 
+    override suspend fun pullUsersFromCloudForLogin(): SupabaseSyncResult {
+        val settings = dao.getSettings() ?: StoreSettingsEntity()
+        if (!globalSettingsSync.isConfigured(settings)) {
+            return SupabaseSyncResult(
+                synced = false,
+                message = "Modo offline local (Supabase no configurado).",
+                remoteUsers = dao.getAllUsers(),
+                errorDetail = "Credenciales de Supabase no configuradas."
+            )
+        }
+
+        val fetchResult = globalSettingsSync.fetchGlobalSettings(settings)
+        var syncedFromGlobal = false
+        var globalUsersCount = 0
+        var globalError: String? = null
+
+        if (fetchResult.isSuccess) {
+            val remoteRecord = fetchResult.getOrNull()
+            val payload = remoteRecord?.payload
+            if (payload != null) {
+                val remoteLogo = payload.logoBase64?.trim().orEmpty()
+                if (remoteLogo.isNotEmpty()) {
+                    applyRemoteLogoToLocalCache(remoteLogo, settings, logoCacheFile)
+                }
+                if (payload.users.isNotEmpty()) {
+                    applyGlobalSettingsUsers(
+                        remoteUsers = payload.users,
+                        payloadUpdatedAtMillis = payload.usersUpdatedAtMillis,
+                        preferRemote = true
+                    )
+                    globalUsersCount = payload.users.take(MAX_POS_USERS).size
+                    syncedFromGlobal = true
+                }
+            }
+        } else {
+            globalError = fetchResult.exceptionOrNull()?.let { ex ->
+                ex.localizedMessage?.takeIf { it.isNotBlank() } ?: ex.javaClass.simpleName
+            } ?: "Error desconocido al consultar DAGUS_GLOBAL_SETTINGS"
+        }
+
+        // Secondary pull from `usuarios_pos` table when needed or available
+        val pullResult = supabaseUsersSync.pullUsers(settings)
+        if (pullResult.synced && pullResult.remoteUsers.isNotEmpty()) {
+            val localByUuid = dao.getAllUsers().associateBy { it.uuid }
+            for (remote in pullResult.remoteUsers.take(MAX_POS_USERS)) {
+                val localMatch = localByUuid[remote.uuid]
+                    ?: dao.getAllUsers().firstOrNull { it.username.trim().equals(remote.username.trim(), ignoreCase = true) }
+                if (localMatch == null) {
+                    if (dao.countUsers() < MAX_POS_USERS) {
+                        dao.insertUser(remote)
+                    }
+                } else if (!syncedFromGlobal || remote.updatedAtMillis > localMatch.updatedAtMillis) {
+                    dao.updateUser(
+                        localMatch.copy(
+                            uuid = remote.uuid,
+                            username = remote.username.trim().lowercase(Locale.ROOT),
+                            displayName = remote.displayName,
+                            role = UserRole.fromCode(remote.role).name,
+                            passwordHash = remote.passwordHash,
+                            isActive = remote.isActive,
+                            updatedAtMillis = maxOf(remote.updatedAtMillis, localMatch.updatedAtMillis)
+                        )
+                    )
+                }
+            }
+        }
+
+        val finalUsers = dao.getAllUsers()
+        return when {
+            syncedFromGlobal -> SupabaseSyncResult(
+                synced = true,
+                message = "Usuarios actualizados desde la nube ($globalUsersCount/$MAX_POS_USERS)",
+                remoteUsers = finalUsers
+            )
+            pullResult.synced -> SupabaseSyncResult(
+                synced = true,
+                message = "Usuarios sincronizados desde Supabase (${finalUsers.size}/$MAX_POS_USERS)",
+                remoteUsers = finalUsers
+            )
+            fetchResult.isSuccess -> SupabaseSyncResult(
+                synced = true,
+                message = "Conexión con la nube OK (usando usuarios locales ${finalUsers.size}/$MAX_POS_USERS)",
+                remoteUsers = finalUsers
+            )
+            else -> {
+                val combinedDetail = listOfNotNull(
+                    globalError?.let { "DAGUS_GLOBAL_SETTINGS: $it" },
+                    pullResult.errorDetail?.let { "usuarios_pos: $it" }
+                ).joinToString(" | ").ifBlank { pullResult.message }
+                SupabaseSyncResult(
+                    synced = false,
+                    message = "Sin conexión con la nube. Puedes ingresar con tus credenciales locales.",
+                    remoteUsers = finalUsers,
+                    errorDetail = combinedDetail
+                )
+            }
+        }
+    }
+
     override suspend fun syncUsersWithSupabase(): SupabaseSyncResult {
         val settings = dao.getSettings() ?: StoreSettingsEntity()
+        val globalOk = runCatching { syncGlobalSettingsWithSupabase() }.getOrDefault(false)
         val pullResult = supabaseUsersSync.pullUsers(settings)
-        if (!pullResult.synced) return pullResult
+        if (!pullResult.synced) {
+            return if (globalOk) {
+                SupabaseSyncResult(
+                    synced = true,
+                    message = "Usuarios y logo sincronizados vía DAGUS_GLOBAL_SETTINGS (${dao.countUsers()}/$MAX_POS_USERS)",
+                    remoteUsers = dao.getAllUsers()
+                )
+            } else {
+                pullResult
+            }
+        }
 
         val localUsers = dao.getAllUsers()
         val localByUuid = localUsers.associateBy { it.uuid }
@@ -508,7 +654,7 @@ class RoomDagusStorageService(
                         uuid = remote.uuid,
                         username = remote.username,
                         displayName = remote.displayName,
-                        role = remote.role,
+                        role = UserRole.fromCode(remote.role).name,
                         passwordHash = remote.passwordHash,
                         isActive = remote.isActive,
                         updatedAtMillis = remote.updatedAtMillis
@@ -531,6 +677,244 @@ class RoomDagusStorageService(
             message = "Usuarios sincronizados con Supabase (${dao.countUsers()}/$MAX_POS_USERS)",
             remoteUsers = dao.getAllUsers()
         )
+    }
+
+    override suspend fun syncGlobalSettingsWithSupabase(logoCacheFileOverride: File?): Boolean {
+        val settings = dao.getSettings() ?: StoreSettingsEntity()
+        if (!globalSettingsSync.isConfigured(settings)) return false
+
+        val fetchResult = globalSettingsSync.fetchGlobalSettings(settings)
+        if (fetchResult.isFailure) return false
+
+        val remoteRecord = fetchResult.getOrNull()
+        val payload = remoteRecord?.payload
+        val targetLogoFile = logoCacheFileOverride ?: logoCacheFile
+
+        // 1. Bidirectional Logo Sync (Base64 <= 260px width)
+        var shouldPushLogo = false
+        var localLogoBase64ToPush: String? = null
+        val remoteLogo = payload?.logoBase64?.trim().orEmpty()
+        if (remoteLogo.isNotEmpty()) {
+            applyRemoteLogoToLocalCache(remoteLogo, settings, targetLogoFile)
+        } else if (payload != null && payload.hasExplicitLogoKey &&
+            settings.logoUri.isNotBlank() &&
+            payload.logoUpdatedAtMillis > (targetLogoFile?.lastModified() ?: 0L)
+        ) {
+            // Logo was explicitly removed on Web
+            runCatching { targetLogoFile?.delete() }
+            dao.upsertSettings(settings.copy(id = 1, logoUri = ""))
+        } else if (settings.logoUri.isNotBlank()) {
+            // Android has a local logo and remote DAGUS_GLOBAL_SETTINGS does not yet have one -> upload it
+            localLogoBase64ToPush = encodeLocalLogoAsBase64(settings, targetLogoFile)
+            if (!localLogoBase64ToPush.isNullOrBlank()) {
+                shouldPushLogo = true
+            }
+        }
+
+        // 2. Bidirectional Users & Passwords Sync (max 2 accounts)
+        var shouldPushUsers = false
+        if (payload != null && payload.users.isNotEmpty()) {
+            applyGlobalSettingsUsers(payload.users, payload.usersUpdatedAtMillis)
+            val currentLocal = dao.getAllUsers().take(MAX_POS_USERS)
+            val remoteByUsername = payload.users.associateBy { it.username.lowercase(Locale.ROOT) }
+            val localHasNewerOrExtra = currentLocal.any { local ->
+                val rem = remoteByUsername[local.username.lowercase(Locale.ROOT)]
+                rem == null || local.updatedAtMillis > rem.updatedAtMillis
+            }
+            if (localHasNewerOrExtra) {
+                shouldPushUsers = true
+            }
+        } else if (dao.countUsers() > 0) {
+            shouldPushUsers = true
+        }
+
+        if (shouldPushLogo || shouldPushUsers) {
+            val merged = SupabaseGlobalSettingsService.buildMergedGlobalSettingsJson(
+                existingPayload = payload,
+                updateLogo = shouldPushLogo,
+                newLogoBase64 = localLogoBase64ToPush,
+                updateUsers = shouldPushUsers,
+                localUsers = dao.getAllUsers().take(MAX_POS_USERS)
+            )
+            globalSettingsSync.upsertGlobalSettings(settings, remoteRecord, merged)
+        }
+
+        return true
+    }
+
+    internal suspend fun applyRemoteLogoToLocalCache(
+        remoteLogo: String,
+        currentSettings: StoreSettingsEntity,
+        targetLogoFile: File?
+    ): Boolean {
+        val cleanRemote = remoteLogo.trim()
+        if (cleanRemote.isEmpty()) return false
+
+        val decodedBytes = SupabaseGlobalSettingsService.decodeLogoBase64ToBytes(cleanRemote)
+        if (decodedBytes != null) {
+            if (targetLogoFile != null) {
+                targetLogoFile.parentFile?.mkdirs()
+                val currentPath = currentSettings.logoUri.substringBefore("?")
+                val alreadyMatches = targetLogoFile.exists() &&
+                    currentPath == targetLogoFile.absolutePath &&
+                    runCatching { targetLogoFile.readBytes().contentEquals(decodedBytes) }.getOrDefault(false)
+                if (!alreadyMatches) {
+                    targetLogoFile.writeBytes(decodedBytes)
+                    val versionedUri = "${targetLogoFile.absolutePath}?v=${System.currentTimeMillis()}"
+                    dao.upsertSettings(currentSettings.copy(id = 1, logoUri = versionedUri))
+                }
+                return true
+            } else {
+                if (currentSettings.logoUri != cleanRemote) {
+                    dao.upsertSettings(currentSettings.copy(id = 1, logoUri = cleanRemote))
+                }
+                return true
+            }
+        }
+
+        if (cleanRemote.startsWith("https://", ignoreCase = true) && currentSettings.logoUri != cleanRemote) {
+            dao.upsertSettings(currentSettings.copy(id = 1, logoUri = cleanRemote))
+            return true
+        }
+        return false
+    }
+
+    internal suspend fun applyGlobalSettingsUsers(
+        remoteUsers: List<GlobalSettingsUserDto>,
+        payloadUpdatedAtMillis: Long = 0L,
+        preferRemote: Boolean = false
+    ): Boolean {
+        val boundedRemote = remoteUsers.take(MAX_POS_USERS)
+        if (boundedRemote.isEmpty()) return false
+        val remoteUsernamesLower = boundedRemote.map { it.username.trim().lowercase(Locale.ROOT) }.toSet()
+
+        var changed = false
+        for (remote in boundedRemote) {
+            val cleanUsername = remote.username.trim().lowercase(Locale.ROOT)
+            if (cleanUsername.length < 3) continue
+
+            val allLocal = dao.getAllUsers()
+            val localMatch = allLocal.firstOrNull { it.uuid == remote.uuid }
+                ?: allLocal.firstOrNull { it.username.trim().equals(cleanUsername, ignoreCase = true) }
+
+            val remoteEffectiveTs = maxOf(remote.updatedAtMillis, payloadUpdatedAtMillis)
+            val normalizedRole = UserRole.fromCode(remote.role).name
+
+            if (localMatch == null) {
+                if (dao.countUsers() >= MAX_POS_USERS) {
+                    // Replace untouched default seed account if Web uses different usernames
+                    val defaultSeed = allLocal.firstOrNull {
+                        it.uuid == "dagus-admin-default-0001" &&
+                            it.username.trim().lowercase(Locale.ROOT) !in remoteUsernamesLower &&
+                            (it.updatedAtMillis == 0L || PasswordSecurity.verifyPassword("dagus2026", it.passwordHash))
+                    }
+                    if (defaultSeed != null) {
+                        dao.deleteUserById(defaultSeed.id)
+                    } else {
+                        continue
+                    }
+                }
+                val newHash = when {
+                    !remote.plainPassword.isNullOrEmpty() -> PasswordSecurity.hashPassword(remote.plainPassword)
+                    !remote.passwordHash.isNullOrBlank() -> remote.passwordHash
+                    else -> continue
+                }
+                dao.insertUser(
+                    PosUserEntity(
+                        uuid = remote.uuid,
+                        username = cleanUsername,
+                        displayName = remote.displayName.trim().ifEmpty { cleanUsername },
+                        role = normalizedRole,
+                        passwordHash = newHash,
+                        isActive = remote.isActive,
+                        updatedAtMillis = remoteEffectiveTs.takeIf { it > 0L } ?: System.currentTimeMillis()
+                    )
+                )
+                changed = true
+            } else {
+                val plainPwd = remote.plainPassword
+                val remoteHash = remote.passwordHash
+                val passwordChangedRemotely = !plainPwd.isNullOrEmpty() &&
+                    !PasswordSecurity.verifyPassword(plainPwd, localMatch.passwordHash)
+                val hashChangedRemotely = plainPwd.isNullOrEmpty() &&
+                    !remoteHash.isNullOrBlank() &&
+                    remoteHash != localMatch.passwordHash
+                val metaChangedRemotely = cleanUsername != localMatch.username ||
+                    remote.displayName.trim().ifEmpty { cleanUsername } != localMatch.displayName ||
+                    normalizedRole != UserRole.fromCode(localMatch.role).name ||
+                    remote.isActive != localMatch.isActive
+
+                val isUntouchedDefaultSeed = localMatch.uuid == "dagus-admin-default-0001" &&
+                    (localMatch.updatedAtMillis == 0L || PasswordSecurity.verifyPassword("dagus2026", localMatch.passwordHash))
+
+                val hasAnyRemoteDiff = passwordChangedRemotely || hashChangedRemotely || metaChangedRemotely
+                val shouldApply = (preferRemote && hasAnyRemoteDiff) ||
+                    (isUntouchedDefaultSeed && hasAnyRemoteDiff) ||
+                    remoteEffectiveTs > localMatch.updatedAtMillis ||
+                    (hasAnyRemoteDiff && (remoteEffectiveTs == 0L || remoteEffectiveTs >= localMatch.updatedAtMillis))
+
+                if (shouldApply) {
+                    val resolvedHash = when {
+                        passwordChangedRemotely && !plainPwd.isNullOrEmpty() -> PasswordSecurity.hashPassword(plainPwd)
+                        hashChangedRemotely && !remoteHash.isNullOrBlank() -> remoteHash
+                        else -> localMatch.passwordHash
+                    }
+                    dao.updateUser(
+                        localMatch.copy(
+                            uuid = remote.uuid.ifBlank { localMatch.uuid },
+                            username = cleanUsername,
+                            displayName = remote.displayName.trim().ifEmpty { localMatch.displayName },
+                            role = normalizedRole,
+                            passwordHash = resolvedHash,
+                            isActive = remote.isActive,
+                            updatedAtMillis = maxOf(remoteEffectiveTs, localMatch.updatedAtMillis)
+                                .takeIf { it > 0L } ?: System.currentTimeMillis()
+                        )
+                    )
+                    changed = true
+                }
+            }
+        }
+        return changed
+    }
+
+    private suspend fun pushUsersToGlobalSettings(
+        settings: StoreSettingsEntity,
+        plainPasswordsByUuidOrUsername: Map<String, String> = emptyMap(),
+        existingRecordOverride: GlobalSettingsRemoteRecord? = null
+    ): Boolean {
+        if (!globalSettingsSync.isConfigured(settings)) return false
+        val existingRecord = existingRecordOverride
+            ?: globalSettingsSync.fetchGlobalSettings(settings).getOrNull()
+        val mergedJson = SupabaseGlobalSettingsService.buildMergedGlobalSettingsJson(
+            existingPayload = existingRecord?.payload,
+            updateUsers = true,
+            localUsers = dao.getAllUsers().take(MAX_POS_USERS),
+            plainPasswordsByUuidOrUsername = plainPasswordsByUuidOrUsername
+        )
+        return globalSettingsSync.upsertGlobalSettings(settings, existingRecord, mergedJson)
+            .getOrDefault(false)
+    }
+
+    private fun encodeLocalLogoAsBase64(
+        settings: StoreSettingsEntity,
+        targetLogoFile: File?
+    ): String? {
+        val rawUri = settings.logoUri.trim()
+        if (rawUri.startsWith("data:image", ignoreCase = true)) return rawUri
+        val candidate = buildList {
+            if (rawUri.isNotEmpty() && !rawUri.startsWith("http", ignoreCase = true)) {
+                add(File(rawUri.substringBefore("?")))
+            }
+            if (targetLogoFile != null) add(targetLogoFile)
+        }.firstOrNull { it.exists() && it.length() > 0L } ?: return null
+
+        val bmp = runCatching { BitmapFactory.decodeFile(candidate.absolutePath) }.getOrNull() ?: return null
+        return try {
+            SupabaseGlobalSettingsService.compressLogoBitmapToBase64(bmp).second
+        } finally {
+            bmp.recycle()
+        }
     }
 
     override suspend fun getCachedCustomer(docNumber: String): Pair<CustomerCacheEntity, String>? {
@@ -1134,27 +1518,68 @@ class RoomDagusStorageService(
         dao.upsertSettings(settings.copy(id = 1))
     }
 
-    override suspend fun saveAndUploadStoreLogo(localPngPath: String): Result<String> {
+    override suspend fun saveAndUploadStoreLogo(
+        localPngPath: String,
+        logoBase64DataUri: String?
+    ): Result<String> {
         val current = dao.getSettings() ?: StoreSettingsEntity()
         val localFile = File(localPngPath)
         if (!localFile.exists()) {
             return Result.failure(IllegalArgumentException("No se encontró el archivo de logo local"))
         }
+
+        val resolvedBase64 = logoBase64DataUri?.takeIf { it.isNotBlank() }
+            ?: runCatching {
+                val bmp = BitmapFactory.decodeFile(localFile.absolutePath)
+                if (bmp != null) {
+                    try {
+                        SupabaseGlobalSettingsService.compressLogoBitmapToBase64(bmp).second
+                    } finally {
+                        bmp.recycle()
+                    }
+                } else null
+            }.getOrNull()
+
+        var syncedGlobal = false
+        if (globalSettingsSync.isConfigured(current) && !resolvedBase64.isNullOrBlank()) {
+            val existingRecord = globalSettingsSync.fetchGlobalSettings(current).getOrNull()
+            val merged = SupabaseGlobalSettingsService.buildMergedGlobalSettingsJson(
+                existingPayload = existingRecord?.payload,
+                updateLogo = true,
+                newLogoBase64 = resolvedBase64
+            )
+            syncedGlobal = globalSettingsSync.upsertGlobalSettings(current, existingRecord, merged)
+                .getOrDefault(false)
+        }
+
+        // Also mirror to Storage bucket if configured as secondary compatibility
         val remoteUrl = if (cloudSync.isConfigured(current)) {
             cloudSync.uploadStoreLogo(localFile, current).getOrNull()
         } else null
 
-        val storedValue = remoteUrl ?: localPngPath
-        dao.upsertSettings(current.copy(id = 1, logoUri = storedValue))
-        return if (remoteUrl != null) {
-            Result.success("Logo guardado y sincronizado con Supabase Storage")
-        } else {
-            Result.success("Logo guardado localmente")
+        val versionedLocalPath = "${localFile.absolutePath}?v=${System.currentTimeMillis()}"
+        dao.upsertSettings(current.copy(id = 1, logoUri = versionedLocalPath))
+
+        return when {
+            syncedGlobal -> Result.success("Logo guardado y sincronizado con Supabase (Web ↔ Android)")
+            remoteUrl != null -> Result.success("Logo guardado y sincronizado con Supabase Storage")
+            else -> Result.success("Logo guardado localmente")
         }
     }
 
     override suspend fun removeStoreLogo(): Boolean {
         val current = dao.getSettings() ?: StoreSettingsEntity()
+        if (globalSettingsSync.isConfigured(current)) {
+            val existingRecord = globalSettingsSync.fetchGlobalSettings(current).getOrNull()
+            if (existingRecord != null) {
+                val merged = SupabaseGlobalSettingsService.buildMergedGlobalSettingsJson(
+                    existingPayload = existingRecord.payload,
+                    updateLogo = true,
+                    newLogoBase64 = ""
+                )
+                globalSettingsSync.upsertGlobalSettings(current, existingRecord, merged)
+            }
+        }
         if (cloudSync.isConfigured(current)) {
             cloudSync.deleteStoreLogo(current)
         }

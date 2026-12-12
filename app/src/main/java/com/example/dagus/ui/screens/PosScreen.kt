@@ -14,16 +14,21 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AddCircle
@@ -78,6 +83,7 @@ import com.example.dagus.data.model.formatMoney
 import com.example.dagus.data.model.formatQty
 import com.example.dagus.ui.components.BarcodeScannerDialog
 import com.example.dagus.ui.components.DagusGradientHeader
+import com.example.dagus.ui.components.LocalIsTabletLayout
 import com.example.dagus.ui.components.ProductThumbnail
 import com.example.dagus.ui.components.StockStatusPill
 import com.example.dagus.ui.viewmodel.AuthSessionState
@@ -172,13 +178,16 @@ fun PosScreen(
         )
 
         BoxWithConstraints(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            val isWideLayout = maxWidth >= 720.dp
+            val isTablet = LocalIsTabletLayout.current
+            val isWideLayout = isTablet || maxWidth >= 560.dp
+            val catalogWeight = if (maxWidth >= 760.dp) 0.58f else 0.52f
+            val catalogPaneWidth = if (isWideLayout) maxWidth * catalogWeight else maxWidth
 
             Row(modifier = Modifier.fillMaxSize()) {
                 // Catalog Pane
                 Box(
                     modifier = Modifier
-                        .weight(if (isWideLayout) 0.58f else 1f)
+                        .weight(if (isWideLayout) catalogWeight else 1f)
                         .fillMaxHeight()
                 ) {
                     Column(modifier = Modifier.fillMaxSize()) {
@@ -288,8 +297,12 @@ fun PosScreen(
                             }
                         }
 
-                        // Product Grid
-                        val columns = if (isWideLayout) 3 else 2
+                        // Product Grid (responsive columns for phone, portrait tablet & landscape tablet)
+                        val columns = when {
+                            catalogPaneWidth >= 520.dp -> 3
+                            catalogPaneWidth >= 260.dp -> 2
+                            else -> 1
+                        }
                         LazyVerticalGrid(
                             columns = GridCells.Fixed(columns),
                             contentPadding = PaddingValues(
@@ -387,8 +400,9 @@ fun PosScreen(
                         color = Color.White,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                         modifier = Modifier
-                            .weight(0.42f)
+                            .weight(1f - catalogWeight)
                             .fillMaxHeight()
+                            .testTag("tablet_pos_cart_pane")
                     ) {
                         PosCartPanel(
                             cartState = cartState,
@@ -536,6 +550,7 @@ fun PosScreen(
     notFoundScannedCode?.let { missingCode ->
         AlertDialog(
             onDismissRequest = { notFoundScannedCode = null },
+            modifier = Modifier.widthIn(max = 560.dp).imePadding(),
             title = { Text("Código no encontrado", color = DagusNavy, fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -751,8 +766,12 @@ private fun VariantQuickPickerSheet(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .widthIn(max = 560.dp)
+            .verticalScroll(rememberScrollState())
+            .imePadding()
+            .navigationBarsPadding()
             .padding(horizontal = 18.dp, vertical = 8.dp)
-            .padding(bottom = 28.dp),
+            .padding(bottom = 20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Row(
@@ -877,9 +896,13 @@ private fun FreeSaleDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier.widthIn(max = 560.dp).imePadding(),
         title = { Text("+ Servicio / Venta Libre", color = DagusNavy, fontWeight = FontWeight.Bold) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 Text(
                     "Cobra un servicio técnico, mano de obra o artículo sin inventario.",
                     style = MaterialTheme.typography.bodySmall,

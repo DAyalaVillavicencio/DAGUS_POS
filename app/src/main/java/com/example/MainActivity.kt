@@ -79,11 +79,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.dagus.data.model.UserRole
 import com.example.dagus.ui.components.LocalIsSettingsTabActive
+import com.example.dagus.ui.components.LocalIsTabletLayout
 import com.example.dagus.ui.components.LocalTabletSettingsAction
+import com.example.dagus.ui.components.YapeAlertBanner
 import com.example.dagus.ui.screens.CatalogScreen
 import com.example.dagus.ui.screens.CustomersScreen
 import com.example.dagus.ui.screens.LoginScreen
@@ -139,6 +142,9 @@ fun DagusPosApp(
     val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
     val cloudSyncState by viewModel.cloudSyncState.collectAsStateWithLifecycle()
     val sendingSunatSaleIds by viewModel.sendingSunatSaleIds.collectAsStateWithLifecycle()
+    val activeYapeAlert by viewModel.activeYapeAlert.collectAsStateWithLifecycle()
+    val recentYapeAlerts by viewModel.recentYapeAlerts.collectAsStateWithLifecycle()
+    val appUpdateState by viewModel.appUpdateState.collectAsStateWithLifecycle()
 
     var selectedTab by rememberSaveable { mutableStateOf(DagusTab.POS) }
     val snackbarHostState = remember { SnackbarHostState() }
@@ -178,6 +184,9 @@ fun DagusPosApp(
 
     // 2. Authentication Gate — Login screen shown before any POS module
     if (!authState.isAuthenticated) {
+        LaunchedEffect(Unit) {
+            viewModel.syncUsersBeforeLogin(silent = true)
+        }
         Scaffold(
             modifier = Modifier.fillMaxSize(),
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -188,6 +197,7 @@ fun DagusPosApp(
                 authState = authState,
                 onLogin = viewModel::login,
                 onClearError = viewModel::clearLoginError,
+                onSyncUsersFromCloud = { viewModel.syncUsersBeforeLogin(silent = false) },
                 modifier = Modifier.padding(innerPadding)
             )
         }
@@ -208,8 +218,9 @@ fun DagusPosApp(
         snapshot.alerts.expiringSoonCount
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val isTablet = maxWidth >= 600.dp
-        val useSideRail = maxWidth >= 820.dp
+        val screenWidthDp = maxWidth
+        val isTablet = screenWidthDp >= 600.dp
+        val useSideRail = isTablet
         val tabletSettingsAction: (() -> Unit)? = if (isTablet && authState.isAdmin) {
             { selectedTab = DagusTab.SETTINGS }
         } else {
@@ -217,6 +228,7 @@ fun DagusPosApp(
         }
 
         CompositionLocalProvider(
+            LocalIsTabletLayout provides isTablet,
             LocalTabletSettingsAction provides tabletSettingsAction,
             LocalIsSettingsTabActive provides (selectedTab == DagusTab.SETTINGS)
         ) {
@@ -224,9 +236,14 @@ fun DagusPosApp(
             modifier = Modifier.fillMaxSize(),
             containerColor = MaterialTheme.colorScheme.background,
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
-            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+            snackbarHost = {
+                if (!useSideRail) {
+                    SnackbarHost(hostState = snackbarHostState)
+                }
+            },
             bottomBar = {
                 if (!useSideRail) {
+                    val useScrollFallback = screenWidthDp < 340.dp
                     Surface(
                         color = Color.White,
                         tonalElevation = 4.dp,
@@ -235,32 +252,43 @@ fun DagusPosApp(
                     ) {
                         Column(modifier = Modifier.navigationBarsPadding()) {
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            val rowModifier = if (useScrollFallback) {
+                                Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(horizontal = 4.dp, vertical = 5.dp)
+                            } else {
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 4.dp, vertical = 5.dp)
+                            }
                             Row(
                                 horizontalArrangement = Arrangement.SpaceEvenly,
                                 verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState())
-                                    .padding(horizontal = 6.dp, vertical = 6.dp)
+                                modifier = rowModifier
                             ) {
                                 visibleTabs.forEach { tab ->
                                     val isSelected = selectedTab == tab
+                                    val itemModifier = if (useScrollFallback) {
+                                        Modifier.widthIn(min = 58.dp)
+                                    } else {
+                                        Modifier.weight(1f)
+                                    }
                                     Column(
                                         horizontalAlignment = Alignment.CenterHorizontally,
                                         verticalArrangement = Arrangement.spacedBy(2.dp),
-                                        modifier = Modifier
-                                            .widthIn(min = if (isTablet) 96.dp else 66.dp)
-                                            .clip(RoundedCornerShape(14.dp))
+                                        modifier = itemModifier
+                                            .clip(RoundedCornerShape(12.dp))
                                             .clickable { selectedTab = tab }
-                                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                                            .padding(horizontal = 2.dp, vertical = 4.dp)
                                             .testTag("nav_${tab.routeId}")
                                     ) {
                                         Box(
                                             contentAlignment = Alignment.Center,
                                             modifier = Modifier
-                                                .clip(RoundedCornerShape(14.dp))
+                                                .clip(RoundedCornerShape(12.dp))
                                                 .background(if (isSelected) DagusSkyLight else Color.Transparent)
-                                                .padding(horizontal = 14.dp, vertical = 4.dp)
+                                                .padding(horizontal = 10.dp, vertical = 3.dp)
                                         ) {
                                             TabIconWithBadge(
                                                 tab = tab,
@@ -272,8 +300,12 @@ fun DagusPosApp(
                                         Text(
                                             text = tab.label,
                                             maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Visible,
+                                            textAlign = TextAlign.Center,
                                             style = MaterialTheme.typography.labelSmall.copy(
+                                                fontSize = 10.sp,
+                                                lineHeight = 12.sp,
                                                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
                                             ),
                                             color = if (isSelected) DagusNavy else MaterialTheme.colorScheme.onSurfaceVariant
@@ -460,6 +492,10 @@ fun DagusPosApp(
                             users = snapshot.users,
                             authState = authState,
                             cloudSyncState = cloudSyncState,
+                            recentYapeAlerts = recentYapeAlerts,
+                            appUpdateState = appUpdateState,
+                            onCheckForUpdates = viewModel::checkForAppUpdates,
+                            onDownloadAndInstallUpdate = viewModel::downloadAndInstallAppUpdate,
                             onSaveSettings = { viewModel.saveSettings(it) },
                             onSaveCloudAndSyncNow = viewModel::saveCloudSyncAndSyncNow,
                             onCreateUser = viewModel::createPosUser,
@@ -471,10 +507,25 @@ fun DagusPosApp(
                             onLogout = viewModel::logout
                         )
                     }
+                    if (useSideRail) {
+                        SnackbarHost(
+                            hostState = snackbarHostState,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .navigationBarsPadding()
+                        )
+                    }
                 }
             }
         }
         }
+
+        // Top floating real-time Yape payment alert banner across all tabs (phone & tablet)
+        YapeAlertBanner(
+            alert = activeYapeAlert,
+            onDismiss = viewModel::dismissYapeAlert,
+            modifier = Modifier.align(Alignment.TopCenter)
+        )
     }
 
     activeReceipt?.let { saleWithItems ->

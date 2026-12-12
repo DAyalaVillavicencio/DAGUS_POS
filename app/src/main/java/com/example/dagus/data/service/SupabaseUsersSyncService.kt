@@ -18,7 +18,8 @@ import java.util.concurrent.TimeUnit
 data class SupabaseSyncResult(
     val synced: Boolean,
     val message: String,
-    val remoteUsers: List<PosUserEntity> = emptyList()
+    val remoteUsers: List<PosUserEntity> = emptyList(),
+    val errorDetail: String? = null
 )
 
 /**
@@ -62,7 +63,8 @@ class SupabaseUsersSyncService {
                 if (!resp.isSuccessful) {
                     return@withContext SupabaseSyncResult(
                         synced = false,
-                        message = "Supabase respondió HTTP ${resp.code}. Usando respaldo local."
+                        message = "Supabase respondió HTTP ${resp.code}. Usando respaldo local.",
+                        errorDetail = "HTTP ${resp.code}: ${body.take(180)}"
                     )
                 }
                 val arr = JSONArray(body)
@@ -93,9 +95,11 @@ class SupabaseUsersSyncService {
                 )
             }
         } catch (e: Exception) {
+            val detail = "${e.javaClass.simpleName}: ${e.localizedMessage ?: "sin conexión"}"
             SupabaseSyncResult(
                 synced = false,
-                message = "Sin conexión a Supabase (${e.localizedMessage ?: "offline"}). Usando respaldo local."
+                message = "Sin conexión a Supabase (${e.localizedMessage ?: "offline"}). Usando respaldo local.",
+                errorDetail = detail
             )
         }
     }

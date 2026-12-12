@@ -43,3 +43,14 @@ val DagusCardGradient = Brush.linearGradient(
 val DagusEmeraldGradient = Brush.horizontalGradient(
     colors = listOf(Color(0xFF047857), EmeraldBright)
 )
+
+// Yape Real-time Payment Alert Accents
+val YapePurple = Color(0xFF742284)
+val YapePurpleDeep = Color(0xFF4F1461)
+val YapeTeal = Color(0xFF00D2A0)
+val YapeContainer = Color(0xFFF3E8FF)
+val YapeOnContainer = Color(0xFF4C1D95)
+
+val YapeAlertGradient = Brush.horizontalGradient(
+    colors = listOf(YapePurpleDeep, YapePurple)
+)

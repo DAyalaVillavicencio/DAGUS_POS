@@ -34,7 +34,8 @@ enum class RealtimeConnectionState(val label: String) {
  */
 class SupabaseRealtimeClient(
     private val scope: CoroutineScope,
-    private val onRemoteTableChanged: (table: String) -> Unit
+    private val onRemoteTableChanged: (table: String) -> Unit,
+    private val onYapeAlertReceived: (YapePaymentAlert) -> Unit = {}
 ) {
     private val wsClient = OkHttpClient.Builder()
         .pingInterval(25, TimeUnit.SECONDS)
@@ -102,6 +103,7 @@ class SupabaseRealtimeClient(
                 override fun onOpen(ws: WebSocket, response: Response) {
                     reconnectAttempt = 0
                     ws.send(buildPhxJoinPayload(creds.anonKey, refCounter.getAndIncrement().toString()))
+                    ws.send(buildYapeAlertPhxJoinPayload(creds.anonKey, refCounter.getAndIncrement().toString()))
                     startHeartbeat(ws)
                 }
 
@@ -126,7 +128,7 @@ class SupabaseRealtimeClient(
         )
     }
 
-    private fun handleIncomingMessage(text: String) {
+    internal fun handleIncomingMessage(text: String) {
         val msg = runCatching { JSONObject(text) }.getOrNull() ?: return
         val event = msg.optString("event")
         val topic = msg.optString("topic")
@@ -143,6 +145,15 @@ class SupabaseRealtimeClient(
             "postgres_changes" -> {
                 val data = msg.optJSONObject("payload")?.optJSONObject("data")
                 val table = data?.optString("table").orEmpty().ifBlank { "all" }
+                if (topic == YAPE_CHANNEL_TOPIC || table.equals(YapePaymentParser.TABLE_CASH_MOVEMENTS, ignoreCase = true)) {
+                    val record = data?.optJSONObject("record")
+                    if (record != null) {
+                        YapePaymentParser.parseSupabaseRow(record)?.let { alert ->
+                            onYapeAlertReceived(alert)
+                        }
+                    }
+                    return
+                }
                 onRemoteTableChanged(table)
             }
             "system" -> {
@@ -187,6 +198,7 @@ class SupabaseRealtimeClient(
 
     companion object {
         const val CHANNEL_TOPIC = "realtime:dagus-pos-sync"
+        const val YAPE_CHANNEL_TOPIC = "realtime:dagus-yape-alerts"
 
         val WATCHED_TABLES = listOf(
             SupabaseCloudService.TABLE_USERS,
@@ -226,6 +238,34 @@ class SupabaseRealtimeClient(
             }
             return JSONObject().apply {
                 put("topic", CHANNEL_TOPIC)
+                put("event", "phx_join")
+                put("payload", payload)
+                put("ref", ref)
+            }.toString()
+        }
+
+        fun buildYapeAlertPhxJoinPayload(anonKey: String, ref: String): String {
+            val postgresChanges = JSONArray().apply {
+                put(
+                    JSONObject().apply {
+                        put("event", "INSERT")
+                        put("schema", "public")
+                        put("table", YapePaymentParser.TABLE_CASH_MOVEMENTS)
+                        put("filter", "type=eq.${YapePaymentParser.YAPE_ALERT_TYPE}")
+                    }
+                )
+            }
+            val config = JSONObject().apply {
+                put("broadcast", JSONObject().put("self", false))
+                put("presence", JSONObject().put("key", ""))
+                put("postgres_changes", postgresChanges)
+            }
+            val payload = JSONObject().apply {
+                put("config", config)
+                put("access_token", anonKey.trim())
+            }
+            return JSONObject().apply {
+                put("topic", YAPE_CHANNEL_TOPIC)
                 put("event", "phx_join")
                 put("payload", payload)
                 put("ref", ref)

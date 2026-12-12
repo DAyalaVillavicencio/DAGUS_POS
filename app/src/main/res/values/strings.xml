@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">Dagus POS</string>
+    <string name="yape_listener_service_label">Detector de Pagos Yape — Dagus POS</string>
 </resources>

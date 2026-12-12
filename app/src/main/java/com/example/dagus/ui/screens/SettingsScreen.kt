@@ -1,6 +1,8 @@
 package com.example.dagus.ui.screens
 
+import android.content.Intent
 import android.net.Uri
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -16,26 +18,32 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Api
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.ManageAccounts
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Receipt
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Storefront
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
@@ -43,6 +51,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -53,6 +62,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -70,16 +80,25 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.example.BuildConfig
 import com.example.dagus.data.local.PosUserEntity
 import com.example.dagus.data.local.StoreSettingsEntity
 import com.example.dagus.data.model.ApisPeruBillingDefaults
 import com.example.dagus.data.model.UserRole
 import com.example.dagus.data.repository.MAX_POS_USERS
+import com.example.dagus.data.service.AppUpdateUiState
+import com.example.dagus.data.service.GitHubReleaseInfo
 import com.example.dagus.data.service.RealtimeConnectionState
 import com.example.dagus.data.service.ReceiptPrintService
 import com.example.dagus.data.service.SupabaseConfigResolver
+import com.example.dagus.data.service.SupabaseGlobalSettingsService
+import com.example.dagus.data.service.YapeDetectorPreferences
+import com.example.dagus.data.service.YapePaymentAlert
 import com.example.dagus.ui.components.DagusGradientHeader
 import com.example.dagus.ui.viewmodel.AuthSessionState
 import com.example.dagus.ui.viewmodel.CloudSyncUiState
@@ -94,6 +113,9 @@ import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.RedContainer
 import com.example.ui.theme.RedCritical
 import com.example.ui.theme.RedOnContainer
+import com.example.ui.theme.YapeContainer
+import com.example.ui.theme.YapeOnContainer
+import com.example.ui.theme.YapePurple
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -102,6 +124,10 @@ fun SettingsScreen(
     users: List<PosUserEntity>,
     authState: AuthSessionState,
     cloudSyncState: CloudSyncUiState,
+    recentYapeAlerts: List<YapePaymentAlert> = emptyList(),
+    appUpdateState: AppUpdateUiState = AppUpdateUiState(),
+    onCheckForUpdates: () -> Unit = {},
+    onDownloadAndInstallUpdate: (GitHubReleaseInfo) -> Unit = {},
     onSaveSettings: (StoreSettingsEntity) -> Unit,
     onSaveCloudAndSyncNow: (String, String) -> Unit,
     onCreateUser: (String, String, UserRole, String, (Boolean, String) -> Unit) -> Unit,
@@ -114,7 +140,35 @@ fun SettingsScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     var selectedSection by remember { mutableIntStateOf(0) }
+
+    var yapePermissionGranted by remember {
+        mutableStateOf(YapeDetectorPreferences.isNotificationAccessGranted(context))
+    }
+    var yapeUserEnabled by remember {
+        mutableStateOf(YapeDetectorPreferences.isUserEnabled(context))
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                yapePermissionGranted = YapeDetectorPreferences.isNotificationAccessGranted(context)
+                yapeUserEnabled = YapeDetectorPreferences.isUserEnabled(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    fun openNotificationListenerSettings() {
+        runCatching {
+            val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }
+    }
 
     val logoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -214,35 +268,49 @@ fun SettingsScreen(
         }
 
         // Admin Sub-tabs: Negocio y APIs | Usuarios y Acceso (X/2)
-        SingleChoiceSegmentedButtonRow(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp)
+        Box(
+            modifier = Modifier.fillMaxWidth(),
+            contentAlignment = Alignment.Center
         ) {
-            SegmentedButton(
-                selected = selectedSection == 0,
-                onClick = { selectedSection = 0 },
-                shape = SegmentedButtonDefaults.itemShape(0, 2),
-                icon = { Icon(Icons.Rounded.Storefront, null, modifier = Modifier.size(16.dp)) },
-                modifier = Modifier.testTag("settings_tab_general")
+            SingleChoiceSegmentedButtonRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 760.dp)
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
             ) {
-                Text("Negocio y APIs")
-            }
-            SegmentedButton(
-                selected = selectedSection == 1,
-                onClick = { selectedSection = 1 },
-                shape = SegmentedButtonDefaults.itemShape(1, 2),
-                icon = { Icon(Icons.Rounded.ManageAccounts, null, modifier = Modifier.size(16.dp)) },
-                modifier = Modifier.testTag("settings_tab_users")
-            ) {
-                Text("Usuarios (${users.size}/$MAX_POS_USERS)")
+                SegmentedButton(
+                    selected = selectedSection == 0,
+                    onClick = { selectedSection = 0 },
+                    shape = SegmentedButtonDefaults.itemShape(0, 2),
+                    icon = { Icon(Icons.Rounded.Storefront, null, modifier = Modifier.size(16.dp)) },
+                    modifier = Modifier.testTag("settings_tab_general")
+                ) {
+                    Text("Negocio y APIs")
+                }
+                SegmentedButton(
+                    selected = selectedSection == 1,
+                    onClick = { selectedSection = 1 },
+                    shape = SegmentedButtonDefaults.itemShape(1, 2),
+                    icon = { Icon(Icons.Rounded.ManageAccounts, null, modifier = Modifier.size(16.dp)) },
+                    modifier = Modifier.testTag("settings_tab_users")
+                ) {
+                    Text("Usuarios (${users.size}/$MAX_POS_USERS)")
+                }
             }
         }
 
-        Column(
+        Box(
             modifier = Modifier
                 .weight(1f)
+                .fillMaxWidth(),
+            contentAlignment = Alignment.TopCenter
+        ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = 760.dp)
                 .verticalScroll(rememberScrollState())
+                .imePadding()
                 .padding(horizontal = 14.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -314,12 +382,29 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
 
-                    // Logo del Comercio (320px PNG + Supabase Storage productos-imagenes/logo-comercio.png)
+                    // Logo del Comercio (<=260px Base64 sincronizado bidireccionalmente Web <-> Android)
                     val localLogo = remember(settings.logoUri) { ReceiptPrintService.localLogoFile(context) }
-                    val logoModel: Any? = remember(settings.logoUri, localLogo.lastModified()) {
+                    val localLogoStamp = if (localLogo.exists()) "${localLogo.lastModified()}_${localLogo.length()}" else "none"
+                    val logoModel: Any? = remember(settings.logoUri, localLogoStamp) {
+                        val rawUri = settings.logoUri.trim()
                         when {
-                            localLogo.exists() && localLogo.length() > 0L -> localLogo
-                            settings.logoUri.isNotBlank() -> settings.logoUri
+                            localLogo.exists() && localLogo.length() > 0L -> {
+                                ImageRequest.Builder(context)
+                                    .data(localLogo)
+                                    .memoryCacheKey("settings_logo_${rawUri}_$localLogoStamp")
+                                    .diskCacheKey("settings_logo_${rawUri}_$localLogoStamp")
+                                    .build()
+                            }
+                            rawUri.startsWith("data:image", ignoreCase = true) -> {
+                                SupabaseGlobalSettingsService.decodeLogoBase64ToBytes(rawUri)
+                            }
+                            rawUri.isNotBlank() -> {
+                                ImageRequest.Builder(context)
+                                    .data(rawUri)
+                                    .memoryCacheKey("settings_logo_$rawUri")
+                                    .diskCacheKey("settings_logo_$rawUri")
+                                    .build()
+                            }
                             else -> null
                         }
                     }
@@ -364,7 +449,7 @@ fun SettingsScreen(
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text("Logo del Comercio", style = MaterialTheme.typography.titleSmall, color = DagusNavy)
                                 Text(
-                                    text = "Se imprime en Ticket 80mm, Hoja A4 y se comparte en Supabase (productos-imagenes/logo-comercio.png).",
+                                    text = "Se imprime en Ticket 80mm, Hoja A4 y PDFs, y se sincroniza bidireccionalmente (Web ↔ Android) en Supabase.",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -562,6 +647,318 @@ fun SettingsScreen(
                             Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
                             Text("Guardar y Sincronizar Ahora", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+
+                // 2.5 Detector de Pagos Yape (NotificationListenerService + Supabase Realtime)
+                SettingsSectionCard(
+                    title = "Detector de Pagos Yape",
+                    icon = Icons.Rounded.NotificationsActive
+                ) {
+                    val yapeDetectorActive = yapePermissionGranted && yapeUserEnabled
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (yapePermissionGranted) EmeraldContainer else RedContainer,
+                            modifier = Modifier.testTag("yape_permission_status_badge")
+                        ) {
+                            Text(
+                                text = if (yapePermissionGranted) "Permiso: Activo" else "Permiso: Inactivo",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = if (yapePermissionGranted) EmeraldOnContainer else RedOnContainer,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                        if (yapePermissionGranted) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (yapeDetectorActive) EmeraldContainer else AmberContainer
+                            ) {
+                                Text(
+                                    text = if (yapeDetectorActive) "Escuchando pagos Yape en vivo" else "Pausado manualmente",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (yapeDetectorActive) EmeraldOnContainer else AmberOnContainer,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                text = "Activar Detector de Notificaciones Yape",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = DagusNavy,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "Escucha únicamente notificaciones de Yape (com.bcp.innovacxion.yapeapp), registra el monto y remitente en Supabase y emite alerta visual + sonora en todos tus dispositivos.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = yapeDetectorActive,
+                            onCheckedChange = { enable ->
+                                if (enable) {
+                                    YapeDetectorPreferences.setUserEnabled(context, true)
+                                    yapeUserEnabled = true
+                                    val granted = YapeDetectorPreferences.isNotificationAccessGranted(context)
+                                    yapePermissionGranted = granted
+                                    if (!granted) {
+                                        openNotificationListenerSettings()
+                                    }
+                                } else {
+                                    YapeDetectorPreferences.setUserEnabled(context, false)
+                                    yapeUserEnabled = false
+                                }
+                            },
+                            modifier = Modifier.testTag("yape_detector_switch")
+                        )
+                    }
+
+                    Button(
+                        onClick = { openNotificationListenerSettings() },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (yapePermissionGranted) DagusNavy else YapePurple,
+                            contentColor = Color.White
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("open_yape_listener_settings_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                            contentDescription = "Abrir acceso a notificaciones",
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = if (yapePermissionGranted) {
+                                "Gestionar Permiso de Notificaciones"
+                            } else {
+                                "Activar Permiso de Notificaciones"
+                            },
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    if (recentYapeAlerts.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = YapeContainer.copy(alpha = 0.55f),
+                            border = BorderStroke(1.dp, YapePurple.copy(alpha = 0.2f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "Últimos pagos Yape detectados:",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = YapeOnContainer
+                                )
+                                recentYapeAlerts.take(3).forEach { alert ->
+                                    Text(
+                                        text = "• S/ ${alert.formattedAmount()} — ${alert.sender} (${alert.formattedDateTime})",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = YapeOnContainer
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2.6 Actualización de Aplicación (GitHub Releases)
+                SettingsSectionCard(
+                    title = "Actualización de Aplicación",
+                    icon = Icons.Rounded.SystemUpdate
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "Versión instalada: ${appUpdateState.installedVersionLabel}",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = DagusNavy,
+                                fontWeight = FontWeight.Bold
+                            )
+                            if (appUpdateState.installedDateLabel.isNotBlank()) {
+                                Text(
+                                    text = "Instalada/actualizada: ${appUpdateState.installedDateLabel}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        if (appUpdateState.availableRelease != null) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (appUpdateState.isUpdateAvailable) AmberContainer else EmeraldContainer
+                            ) {
+                                Text(
+                                    text = if (appUpdateState.isUpdateAvailable) "Nueva versión" else "Al día",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (appUpdateState.isUpdateAvailable) AmberOnContainer else EmeraldOnContainer,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = "Consulta la compilación más reciente publicada en GitHub Releases (DAyalaVillavicencio/DAGUS_POS) e instala la actualización directamente en tu dispositivo.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    appUpdateState.statusMessage?.let { status ->
+                        Text(
+                            text = status,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (appUpdateState.errorDetail.isNullOrBlank()) DagusNavy else RedCritical,
+                            modifier = Modifier.testTag("app_update_status_text")
+                        )
+                    }
+
+                    appUpdateState.errorDetail?.takeIf { it.isNotBlank() }?.let { err ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = RedContainer,
+                            border = BorderStroke(1.dp, RedCritical.copy(alpha = 0.35f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = err,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = RedOnContainer,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
+
+                    if (appUpdateState.isDownloading) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            LinearProgressIndicator(
+                                progress = { appUpdateState.downloadProgress.coerceIn(0f, 1f) },
+                                color = EmeraldPrimary,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(8.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                            )
+                            Text(
+                                text = "Descargando APK: ${(appUpdateState.downloadProgress * 100).toInt()}%",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = EmeraldPrimary,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    Button(
+                        onClick = onCheckForUpdates,
+                        enabled = !appUpdateState.isChecking && !appUpdateState.isDownloading,
+                        colors = ButtonDefaults.buttonColors(containerColor = DagusNavy),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("check_app_updates_button")
+                    ) {
+                        if (appUpdateState.isChecking) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text("Buscando actualizaciones...", fontWeight = FontWeight.Bold)
+                        } else {
+                            Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Buscar Actualizaciones", fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    appUpdateState.availableRelease?.let { release ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = DagusSkySoft.copy(alpha = 0.65f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "${release.releaseName} (${release.tagName})",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = DagusNavy,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = buildString {
+                                        append("Publicado: ${release.formattedBuildDate()}")
+                                        val sz = release.formattedSizeMb()
+                                        if (sz.isNotEmpty()) append(" • ${release.assetName} ($sz)")
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                if (release.body.isNotBlank()) {
+                                    Text(
+                                        text = release.body.take(240),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Button(
+                                    onClick = { onDownloadAndInstallUpdate(release) },
+                                    enabled = !appUpdateState.isDownloading && !appUpdateState.isChecking,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = if (appUpdateState.isUpdateAvailable) EmeraldPrimary else DagusNavy
+                                    ),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("install_app_update_button")
+                                ) {
+                                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = if (appUpdateState.isUpdateAvailable) {
+                                            "Descargar e Instalar Actualización"
+                                        } else {
+                                            "Descargar y Reinstalar APK"
+                                        },
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -794,6 +1191,7 @@ fun SettingsScreen(
             }
 
             Spacer(Modifier.height(20.dp))
+        }
         }
     }
 }

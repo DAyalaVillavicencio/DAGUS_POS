@@ -141,31 +141,50 @@ object ReceiptPrintService {
     }
 
     private fun loadStoreLogoBitmap(context: Context, settings: StoreSettingsEntity): Bitmap? {
+        val uri = settings.logoUri.trim()
+
+        // 1. Direct Base64 data URI fallback if stored in settings
+        if (uri.startsWith("data:image", ignoreCase = true)) {
+            val bytes = SupabaseGlobalSettingsService.decodeLogoBase64ToBytes(uri)
+            if (bytes != null) {
+                val decoded = runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
+                if (decoded != null) return scaleLogoBitmapIfNeeded(decoded)
+            }
+        }
+
+        // 2. Local cached logo file (synced from DAGUS_GLOBAL_SETTINGS or selected locally)
         val candidateFiles = buildList {
-            val uri = settings.logoUri.trim()
-            if (uri.isNotEmpty() && !uri.startsWith("http", ignoreCase = true)) {
-                add(File(uri))
+            if (uri.isNotEmpty() &&
+                !uri.startsWith("http", ignoreCase = true) &&
+                !uri.startsWith("data:", ignoreCase = true)
+            ) {
+                val cleanPath = uri.substringBefore("?")
+                add(File(cleanPath))
             }
             add(localLogoFile(context))
         }
         val file = candidateFiles.firstOrNull { it.exists() && it.length() > 0L } ?: return null
         return runCatching {
             val bmp = BitmapFactory.decodeFile(file.absolutePath) ?: return null
-            val maxDim = maxOf(bmp.width, bmp.height)
-            if (maxDim > 320) {
-                val scale = 320f / maxDim.toFloat()
-                val scaled = Bitmap.createScaledBitmap(
-                    bmp,
-                    (bmp.width * scale).toInt().coerceAtLeast(1),
-                    (bmp.height * scale).toInt().coerceAtLeast(1),
-                    true
-                )
-                if (scaled !== bmp) bmp.recycle()
-                scaled
-            } else {
-                bmp
-            }
+            scaleLogoBitmapIfNeeded(bmp)
         }.getOrNull()
+    }
+
+    private fun scaleLogoBitmapIfNeeded(bmp: Bitmap): Bitmap {
+        val maxDim = maxOf(bmp.width, bmp.height)
+        return if (maxDim > 320) {
+            val scale = 320f / maxDim.toFloat()
+            val scaled = Bitmap.createScaledBitmap(
+                bmp,
+                (bmp.width * scale).toInt().coerceAtLeast(1),
+                (bmp.height * scale).toInt().coerceAtLeast(1),
+                true
+            )
+            if (scaled !== bmp) bmp.recycle()
+            scaled
+        } else {
+            bmp
+        }
     }
 
     fun loadStoreLogoDataUri(context: Context, settings: StoreSettingsEntity): String? {
@@ -727,6 +746,12 @@ object ReceiptPrintService {
             }
         }
 
+        val manualObs = saleWithItems.manualObservation
+        if (manualObs.isNotBlank()) {
+            y += 3f
+            drawWrappedLeft("Obs: $manualObs", bodyPaint, 13.4f)
+        }
+
         drawDashedDivider()
 
         // Centered SUNAT CDR / Hash
@@ -1107,7 +1132,23 @@ object ReceiptPrintService {
         canvas.drawText("IMPORTE TOTAL", summaryX + 10f, sy + 18f, totalWhiteLeft)
         canvas.drawText("${settings.currencySymbol} ${formatMoney(s.totalAmount)}", pageW - margin - 10f, sy + 18f, totalWhiteRight)
 
-        y = summaryRect.bottom + 20f
+        y = summaryRect.bottom + 14f
+
+        val manualObsA4 = saleWithItems.manualObservation
+        if (manualObsA4.isNotBlank()) {
+            val obsLines = wrapText("Obs: $manualObsA4", bodyPaint, contentW)
+            val obsHeight = obsLines.size * 12f + 10f
+            if (y + obsHeight > pageH - margin - 40f) {
+                startNextPage(withTableHeader = false)
+            }
+            obsLines.forEach { line ->
+                canvas.drawText(line, margin, y, bodyPaint)
+                y += 12f
+            }
+            y += 6f
+        } else {
+            y += 6f
+        }
 
         // Footer + SUNAT acceptance note
         strokePaint.color = borderGray
@@ -1502,6 +1543,16 @@ object ReceiptPrintService {
               margin-top: 6px;
               color: #000000;
             }
+            .obs-block {
+              margin-top: 4px;
+              max-width: 100%;
+              font-size: 13px;
+              line-height: 1.35;
+              color: #000000;
+              overflow-wrap: anywhere;
+              word-break: break-word;
+              white-space: pre-wrap;
+            }
             .sunat-footer {
               text-align: center;
               font-size: 12px;
@@ -1554,6 +1605,7 @@ object ReceiptPrintService {
           <div class="row total"><span>TOTAL:</span><span>${settings.currencySymbol} ${formatMoney(s.totalAmount)}</span></div>
           ${if (docType != PosDocumentType.COTIZACION && docType != PosDocumentType.GUIA_REMISION) "<div class='row'><span class='label'>PAGO:</span><span>${esc(payLabel)}</span></div>" else ""}
           $cashRows
+          ${saleWithItems.manualObservation.takeIf { it.isNotBlank() }?.let { obs -> "<div class='obs-block'><span class='label'>Obs:</span> ${esc(obs)}</div>" } ?: ""}
           <div class="hr"></div>
           ${if (meta.sunatBilling?.sunatAccepted == true) {
             "<div class='sunat-footer'>" +
@@ -1570,7 +1622,7 @@ object ReceiptPrintService {
         """.trimIndent()
     }
 
-    private fun buildA4Html(
+    internal fun buildA4Html(
         saleWithItems: SaleWithItems,
         settings: StoreSettingsEntity,
         logoDataUri: String?
@@ -1668,6 +1720,7 @@ object ReceiptPrintService {
             .summary { width: 280px; margin-left: auto; border: 1px solid #D0DCE7; border-radius: 8px; overflow: hidden; }
             .summary-row { display: flex; justify-content: space-between; padding: 6px 12px; border-bottom: 1px solid #E2E8F0; }
             .summary-total { background: #059669; color: #fff; font-weight: bold; font-size: 15px; }
+            .obs-block { margin-top: 12px; padding: 8px 10px; background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 6px; font-size: 11px; color: #0F172A; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; white-space: pre-wrap; }
             .footer { margin-top: 24px; text-align: center; color: #52657A; font-size: 11px; border-top: 1px dashed #CBD5E1; padding-top: 10px; }
           </style>
         </head>
@@ -1731,6 +1784,8 @@ object ReceiptPrintService {
             ${if (docType != PosDocumentType.COTIZACION && docType != PosDocumentType.GUIA_REMISION && s.paymentMethod == PaymentMethod.EFECTIVO.name) "<div class='summary-row'><span>Recibido / Vuelto</span><span>${settings.currencySymbol} ${formatMoney(s.amountReceived)} / ${settings.currencySymbol} ${formatMoney(s.changeGiven)}</span></div>" else ""}
             <div class="summary-row summary-total"><span>IMPORTE TOTAL</span><span>${settings.currencySymbol} ${formatMoney(s.totalAmount)}</span></div>
           </div>
+
+          ${saleWithItems.manualObservation.takeIf { it.isNotBlank() }?.let { obs -> "<div class='obs-block'><b>Obs:</b> ${esc(obs)}</div>" } ?: ""}
 
           <div class="footer">
             ${if (meta.sunatBilling?.sunatAccepted == true) {

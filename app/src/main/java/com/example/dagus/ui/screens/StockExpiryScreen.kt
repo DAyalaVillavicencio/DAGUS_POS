@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -11,13 +12,17 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Edit
@@ -160,86 +165,153 @@ fun StockExpiryScreen(
             }
         }
 
-        LazyColumn(
-            contentPadding = PaddingValues(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-            modifier = Modifier.weight(1f)
+        BoxWithConstraints(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
         ) {
-            // 4 Visual Alert Summary Cards (2x2 grid)
-            item {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        AlertSummaryCard(
-                            title = "Agotados",
-                            count = snapshot.alerts.outOfStockCount,
-                            icon = Icons.Rounded.Inventory2,
-                            bg = RedContainer,
-                            fg = RedOnContainer,
-                            selected = filterMode == StockFilterMode.OUT_OF_STOCK,
-                            onClick = {
-                                filterMode = if (filterMode == StockFilterMode.OUT_OF_STOCK) StockFilterMode.ALL else StockFilterMode.OUT_OF_STOCK
-                            },
-                            modifier = Modifier.weight(1f)
-                        )
-                        AlertSummaryCard(
-                            title = "Stock Bajo",
-                            count = snapshot.alerts.lowStockCount,
-                            icon = Icons.Rounded.WarningAmber,
-                            bg = AmberContainer,
-                            fg = AmberOnContainer,
-                            selected = filterMode == StockFilterMode.LOW_STOCK,
-                            onClick = {
-                                filterMode = if (filterMode == StockFilterMode.LOW_STOCK) StockFilterMode.ALL else StockFilterMode.LOW_STOCK
-                            },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        AlertSummaryCard(
-                            title = "Por Vencer (≤30d)",
-                            count = snapshot.alerts.expiringSoonCount,
-                            icon = Icons.Rounded.HourglassTop,
-                            bg = AmberContainer,
-                            fg = AmberOnContainer,
-                            selected = filterMode == StockFilterMode.EXPIRING_SOON,
-                            onClick = {
-                                filterMode = if (filterMode == StockFilterMode.EXPIRING_SOON) StockFilterMode.ALL else StockFilterMode.EXPIRING_SOON
-                            },
-                            modifier = Modifier.weight(1f)
-                        )
-                        AlertSummaryCard(
-                            title = "Vencidos",
-                            count = snapshot.alerts.expiredCount,
-                            icon = Icons.Rounded.EventBusy,
-                            bg = RedContainer,
-                            fg = RedOnContainer,
-                            selected = filterMode == StockFilterMode.EXPIRED,
-                            onClick = {
-                                filterMode = if (filterMode == StockFilterMode.EXPIRED) StockFilterMode.ALL else StockFilterMode.EXPIRED
-                            },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                    if (filterMode != StockFilterMode.ALL) {
-                        TextButton(onClick = { filterMode = StockFilterMode.ALL }) {
-                            Text("Mostrar todo el inventario (${snapshot.products.size})")
+            val isWide = maxWidth >= 680.dp
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.TopCenter
+            ) {
+                LazyColumn(
+                    contentPadding = PaddingValues(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .widthIn(max = 960.dp)
+                ) {
+                    // 4 Visual Alert Summary Cards (4-in-a-row on wide tablets, 2x2 on phones/portrait tablets)
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (isWide) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    AlertSummaryCard(
+                                        title = "Agotados",
+                                        count = snapshot.alerts.outOfStockCount,
+                                        icon = Icons.Rounded.Inventory2,
+                                        bg = RedContainer,
+                                        fg = RedOnContainer,
+                                        selected = filterMode == StockFilterMode.OUT_OF_STOCK,
+                                        onClick = {
+                                            filterMode = if (filterMode == StockFilterMode.OUT_OF_STOCK) StockFilterMode.ALL else StockFilterMode.OUT_OF_STOCK
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    AlertSummaryCard(
+                                        title = "Stock Bajo",
+                                        count = snapshot.alerts.lowStockCount,
+                                        icon = Icons.Rounded.WarningAmber,
+                                        bg = AmberContainer,
+                                        fg = AmberOnContainer,
+                                        selected = filterMode == StockFilterMode.LOW_STOCK,
+                                        onClick = {
+                                            filterMode = if (filterMode == StockFilterMode.LOW_STOCK) StockFilterMode.ALL else StockFilterMode.LOW_STOCK
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    AlertSummaryCard(
+                                        title = "Por Vencer (≤30d)",
+                                        count = snapshot.alerts.expiringSoonCount,
+                                        icon = Icons.Rounded.HourglassTop,
+                                        bg = AmberContainer,
+                                        fg = AmberOnContainer,
+                                        selected = filterMode == StockFilterMode.EXPIRING_SOON,
+                                        onClick = {
+                                            filterMode = if (filterMode == StockFilterMode.EXPIRING_SOON) StockFilterMode.ALL else StockFilterMode.EXPIRING_SOON
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    AlertSummaryCard(
+                                        title = "Vencidos",
+                                        count = snapshot.alerts.expiredCount,
+                                        icon = Icons.Rounded.EventBusy,
+                                        bg = RedContainer,
+                                        fg = RedOnContainer,
+                                        selected = filterMode == StockFilterMode.EXPIRED,
+                                        onClick = {
+                                            filterMode = if (filterMode == StockFilterMode.EXPIRED) StockFilterMode.ALL else StockFilterMode.EXPIRED
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            } else {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    AlertSummaryCard(
+                                        title = "Agotados",
+                                        count = snapshot.alerts.outOfStockCount,
+                                        icon = Icons.Rounded.Inventory2,
+                                        bg = RedContainer,
+                                        fg = RedOnContainer,
+                                        selected = filterMode == StockFilterMode.OUT_OF_STOCK,
+                                        onClick = {
+                                            filterMode = if (filterMode == StockFilterMode.OUT_OF_STOCK) StockFilterMode.ALL else StockFilterMode.OUT_OF_STOCK
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    AlertSummaryCard(
+                                        title = "Stock Bajo",
+                                        count = snapshot.alerts.lowStockCount,
+                                        icon = Icons.Rounded.WarningAmber,
+                                        bg = AmberContainer,
+                                        fg = AmberOnContainer,
+                                        selected = filterMode == StockFilterMode.LOW_STOCK,
+                                        onClick = {
+                                            filterMode = if (filterMode == StockFilterMode.LOW_STOCK) StockFilterMode.ALL else StockFilterMode.LOW_STOCK
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    AlertSummaryCard(
+                                        title = "Por Vencer (≤30d)",
+                                        count = snapshot.alerts.expiringSoonCount,
+                                        icon = Icons.Rounded.HourglassTop,
+                                        bg = AmberContainer,
+                                        fg = AmberOnContainer,
+                                        selected = filterMode == StockFilterMode.EXPIRING_SOON,
+                                        onClick = {
+                                            filterMode = if (filterMode == StockFilterMode.EXPIRING_SOON) StockFilterMode.ALL else StockFilterMode.EXPIRING_SOON
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    AlertSummaryCard(
+                                        title = "Vencidos",
+                                        count = snapshot.alerts.expiredCount,
+                                        icon = Icons.Rounded.EventBusy,
+                                        bg = RedContainer,
+                                        fg = RedOnContainer,
+                                        selected = filterMode == StockFilterMode.EXPIRED,
+                                        onClick = {
+                                            filterMode = if (filterMode == StockFilterMode.EXPIRED) StockFilterMode.ALL else StockFilterMode.EXPIRED
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                            if (filterMode != StockFilterMode.ALL) {
+                                TextButton(onClick = { filterMode = StockFilterMode.ALL }) {
+                                    Text("Mostrar todo el inventario (${snapshot.products.size})")
+                                }
+                            }
                         }
                     }
+
+                    items(filteredProducts, key = { it.product.id }) { product ->
+                        StockProductBatchesCard(
+                            item = product,
+                            canEditInventory = authState.isAdmin,
+                            onQuickRestock = {
+                                preselectedProductForRestock = product
+                                showRestockDialog = true
+                            },
+                            onAdjustBatch = { batch -> adjustingBatch = product to batch }
+                        )
+                    }
+                    item { Spacer(Modifier.height(20.dp)) }
                 }
             }
-
-            items(filteredProducts, key = { it.product.id }) { product ->
-                StockProductBatchesCard(
-                    item = product,
-                    canEditInventory = authState.isAdmin,
-                    onQuickRestock = {
-                        preselectedProductForRestock = product
-                        showRestockDialog = true
-                    },
-                    onAdjustBatch = { batch -> adjustingBatch = product to batch }
-                )
-            }
-            item { Spacer(Modifier.height(20.dp)) }
         }
     }
 
@@ -438,9 +510,13 @@ private fun RegisterStockEntryDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier.widthIn(max = 560.dp).imePadding(),
         title = { Text("Ingreso de Mercadería / Lote", color = DagusNavy, fontWeight = FontWeight.Bold) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 Box {
                     OutlinedButton(onClick = { productDrop = true }, modifier = Modifier.fillMaxWidth()) {
                         Text(selectedProduct.product.name, maxLines = 1)
@@ -553,9 +629,13 @@ private fun AdjustBatchDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier.widthIn(max = 560.dp).imePadding(),
         title = { Text("Ajuste Manual de Inventario") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Text("${product.product.name} • ${batch.batchNumber}", style = MaterialTheme.typography.titleSmall, color = DagusNavy)
                 OutlinedTextField(
                     value = newQtyText,

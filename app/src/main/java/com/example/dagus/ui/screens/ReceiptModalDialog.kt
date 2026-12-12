@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -74,6 +75,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.example.dagus.data.local.StoreSettingsEntity
 import com.example.dagus.data.model.PaymentMethod
 import com.example.dagus.data.model.PosDocumentType
@@ -87,6 +89,7 @@ import com.example.dagus.data.service.ExternalIntegrationService
 import com.example.dagus.data.service.ReceiptPdfResult
 import com.example.dagus.data.service.ReceiptPrintFormat
 import com.example.dagus.data.service.ReceiptPrintService
+import com.example.dagus.data.service.SupabaseGlobalSettingsService
 import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.AmberOnContainer
 import com.example.ui.theme.AmberWarning
@@ -137,8 +140,10 @@ fun ReceiptModalDialog(
             shape = RoundedCornerShape(24.dp),
             color = MaterialTheme.colorScheme.background,
             modifier = Modifier
-                .fillMaxWidth(0.95f)
-                .padding(vertical = 16.dp)
+                .fillMaxWidth(0.94f)
+                .widthIn(max = 560.dp)
+                .imePadding()
+                .padding(vertical = 12.dp)
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 // Header
@@ -496,10 +501,27 @@ fun ReceiptModalDialog(
 private fun resolveStoreLogoModel(settings: StoreSettingsEntity): Any? {
     val context = LocalContext.current
     val localFile = remember(settings.logoUri) { ReceiptPrintService.localLogoFile(context) }
-    return remember(settings.logoUri, localFile.lastModified()) {
+    val fileStamp = if (localFile.exists()) "${localFile.lastModified()}_${localFile.length()}" else "none"
+    return remember(settings.logoUri, fileStamp) {
+        val rawUri = settings.logoUri.trim()
         when {
-            localFile.exists() && localFile.length() > 0L -> localFile
-            settings.logoUri.isNotBlank() -> settings.logoUri
+            localFile.exists() && localFile.length() > 0L -> {
+                ImageRequest.Builder(context)
+                    .data(localFile)
+                    .memoryCacheKey("dagus_logo_${rawUri}_$fileStamp")
+                    .diskCacheKey("dagus_logo_${rawUri}_$fileStamp")
+                    .build()
+            }
+            rawUri.startsWith("data:image", ignoreCase = true) -> {
+                SupabaseGlobalSettingsService.decodeLogoBase64ToBytes(rawUri)
+            }
+            rawUri.isNotBlank() -> {
+                ImageRequest.Builder(context)
+                    .data(rawUri)
+                    .memoryCacheKey("dagus_logo_$rawUri")
+                    .diskCacheKey("dagus_logo_$rawUri")
+                    .build()
+            }
             else -> null
         }
     }
@@ -757,6 +779,19 @@ private fun Thermal80mmPreviewCard(
                             )
                         }
                     }
+                }
+
+                val manualObs = remember(s.notes, s.id) { saleWithItems.manualObservation }
+                if (manualObs.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "Obs: $manualObs",
+                        style = ticketBaseStyle,
+                        softWrap = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("thermal_obs_text")
+                    )
                 }
 
                 HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp), thickness = 1.dp, color = pureBlack)
@@ -1193,6 +1228,26 @@ private fun A4SheetPreviewCard(
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text("I.G.V. (18%)", style = MaterialTheme.typography.bodySmall)
                     Text("${settings.currencySymbol} ${formatMoney(breakdown.igvAmount)}", style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono))
+                }
+            }
+
+            val manualObsA4 = remember(s.notes, s.id) { saleWithItems.manualObservation }
+            if (manualObsA4.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = DagusSkySoft,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Obs: $manualObsA4",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = DagusNavy,
+                        softWrap = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .testTag("a4_obs_text")
+                    )
                 }
             }
 

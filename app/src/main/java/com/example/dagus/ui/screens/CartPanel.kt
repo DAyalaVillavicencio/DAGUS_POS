@@ -12,9 +12,12 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -144,6 +147,8 @@ fun PosCartPanel(
         modifier = modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
+            .imePadding()
+            .navigationBarsPadding()
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -573,6 +578,7 @@ fun PosCartPanel(
         var priceText by remember(item.cartKey) { mutableStateOf(formatMoney(item.appliedUnitPrice)) }
         AlertDialog(
             onDismissRequest = { editingPriceItem = null },
+            modifier = Modifier.widthIn(max = 560.dp).imePadding(),
             title = { Text("Editar Precio en Cesta") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -630,6 +636,7 @@ fun PosCartPanel(
         val unitLabel = SunatUnits.byCode(item.unitCode).name
         AlertDialog(
             onDismissRequest = { editingQtyItem = null },
+            modifier = Modifier.widthIn(max = 560.dp).imePadding(),
             title = { Text("Cantidad ($unitLabel)") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1324,16 +1331,26 @@ private fun CheckoutCustomerCard(
                     .testTag("customer_name_input")
             )
 
-            // Dirección — ALWAYS visible (mandatory for Facturas, optional for Boleta/NV/Cotización)
+            // Dirección — ALWAYS visible and editable (mandatory for Facturas, optional for Boleta/NV/Cotización)
             OutlinedTextField(
                 value = cartState.customerAddress,
                 onValueChange = onCustomerAddressChange,
                 label = {
-                    Text(if (isFactura) "Dirección Fiscal *" else "Dirección (opcional)")
+                    Text(
+                        when {
+                            isFactura -> "Dirección Fiscal *"
+                            cleanDocDigits.length == 11 -> "Dirección Fiscal"
+                            else -> "Dirección (opcional)"
+                        }
+                    )
                 },
                 placeholder = {
                     Text(
-                        if (isFactura) "Dirección fiscal obligatoria para Factura" else "Dirección del cliente"
+                        when {
+                            isFactura -> "Dirección fiscal obligatoria para Factura"
+                            cleanDocDigits.length == 11 -> "Autocompletada por SUNAT o ingresa manualmente"
+                            else -> "Dirección del cliente (opcional)"
+                        }
                     )
                 },
                 singleLine = true,

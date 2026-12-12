@@ -36,12 +36,17 @@ import com.example.dagus.data.service.ExternalIntegrationService
 import com.example.dagus.data.service.PasswordSecurity
 import com.example.dagus.data.service.ReceiptPrintFormat
 import com.example.dagus.data.service.ReceiptPrintService
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
 import com.example.dagus.data.service.SupabaseCloudService
 import com.example.dagus.data.service.SupabaseConfigResolver
+import com.example.dagus.data.service.SupabaseGlobalSettingsService
 import com.example.dagus.data.service.SupabaseRealtimeClient
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
+import java.io.File
 import org.junit.AfterClass
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -87,8 +92,9 @@ class ExampleRobolectricTest {
         composeTestRule.waitUntil(timeoutMillis = 10_000) {
             composeTestRule.onAllNodesWithTag("login_username_input").fetchSemanticsNodes().isNotEmpty()
         }
+        assertTrue(composeTestRule.onAllNodesWithTag("login_sync_users_button").fetchSemanticsNodes().isNotEmpty())
 
-        composeTestRule.onNodeWithTag("login_username_input").performTextInput("admin")
+        composeTestRule.onNodeWithTag("login_username_input").performTextInput("  AdMiN  ")
         composeTestRule.onNodeWithTag("login_password_input").performTextInput("dagus2026")
         composeTestRule.onNodeWithTag("login_submit_button").performClick()
 
@@ -96,7 +102,8 @@ class ExampleRobolectricTest {
             composeTestRule.onAllNodesWithTag("rail_pos_screen").fetchSemanticsNodes().isNotEmpty()
         }
 
-        // POS search barcode scan button AND checkout customer DNI/RUC inputs are visible immediately
+        // POS search barcode scan button, two-pane cart, AND checkout customer DNI/RUC inputs are visible immediately
+        assertTrue(composeTestRule.onAllNodesWithTag("tablet_pos_cart_pane").fetchSemanticsNodes().isNotEmpty())
         assertTrue(composeTestRule.onAllNodesWithTag("pos_barcode_scan_button").fetchSemanticsNodes().isNotEmpty())
         assertTrue(composeTestRule.onAllNodesWithTag("customer_doc_input").fetchSemanticsNodes().isNotEmpty())
         assertTrue(composeTestRule.onAllNodesWithTag("lookup_customer_api_button").fetchSemanticsNodes().isNotEmpty())
@@ -185,11 +192,12 @@ class ExampleRobolectricTest {
         assertNull(service.buildLookupUrl("https://127.0.0.1/api", CustomerDocType.DNI, "45891234", "tok123"))
 
         val dniJson = """
-            {"dni":"45891234","nombres":"CARLOS ALBERTO","apellidoPaterno":"MENDOZA","apellidoMaterno":"QUISPE"}
+            {"dni":"45891234","nombres":"CARLOS ALBERTO","apellidoPaterno":"MENDOZA","apellidoMaterno":"QUISPE","direccion":"-"}
         """.trimIndent()
         val dniRes = service.parseApisPeruResponse(dniJson, CustomerDocType.DNI)
         assertTrue(dniRes.success)
         assertEquals("CARLOS ALBERTO MENDOZA QUISPE", dniRes.name)
+        assertEquals("", dniRes.address)
         assertFalse(dniRes.fromCache)
 
         val rucJson = """
@@ -210,6 +218,45 @@ class ExampleRobolectricTest {
         assertEquals("JR. COMERCIO 140 - LUCMA, MARISCAL LUZURIAGA, ANCASH", rucRes.address)
         assertEquals("ACTIVO", rucRes.sunatEstado)
         assertEquals("HABIDO", rucRes.sunatCondicion)
+
+        // RUC 20 where direccion already includes distrito/provincia/departamento (must not duplicate)
+        val rucAlreadyFullJson = """
+            {
+              "success": true,
+              "data": {
+                "ruc": "20100047218",
+                "razonSocial": "DISTRIBUIDORA NORTE S.A.",
+                "direccion": "AV. LARCO 450, MIRAFLORES, LIMA",
+                "distrito": "MIRAFLORES",
+                "provincia": "LIMA",
+                "departamento": "LIMA",
+                "estado": "ACTIVO",
+                "condicion": "HABIDO"
+              }
+            }
+        """.trimIndent()
+        val rucAlreadyFullRes = service.parseApisPeruResponse(rucAlreadyFullJson, CustomerDocType.RUC)
+        assertTrue(rucAlreadyFullRes.success)
+        assertEquals("DISTRIBUIDORA NORTE S.A.", rucAlreadyFullRes.name)
+        assertEquals("AV. LARCO 450, MIRAFLORES, LIMA", rucAlreadyFullRes.address)
+
+        // RUC 10 (persona natural) where SUNAT hides address as "-" (must return empty address, never "-" or lone ubigeo)
+        val ruc10HiddenJson = """
+            {
+              "ruc": "10458912341",
+              "razonSocial": "MENDOZA QUISPE CARLOS ALBERTO",
+              "direccion": "-",
+              "distrito": "LUCMA",
+              "provincia": "MARISCAL LUZURIAGA",
+              "departamento": "ANCASH",
+              "estado": "ACTIVO",
+              "condicion": "HABIDO"
+            }
+        """.trimIndent()
+        val ruc10Res = service.parseApisPeruResponse(ruc10HiddenJson, CustomerDocType.RUC)
+        assertTrue(ruc10Res.success)
+        assertEquals("MENDOZA QUISPE CARLOS ALBERTO", ruc10Res.name)
+        assertEquals("", ruc10Res.address)
 
         val errRes = service.parseApisPeruResponse("""{"success":false,"message":"No se encontraron resultados"}""", CustomerDocType.DNI)
         assertFalse(errRes.success)
@@ -1222,6 +1269,591 @@ class ExampleRobolectricTest {
         assertEquals("KGM", dispDetails.getJSONObject(1).getString("unidad"))
         assertEquals("ZZ", dispDetails.getJSONObject(2).getString("unidad"))
     }
+
+    @Test
+    fun `global settings service excludes SYSTEM_CONFIG from cash, compresses logo to 260px, and merges Web JSON`() {
+        // 1. Exclude SYSTEM_CONFIG / DAGUS_GLOBAL_SETTINGS from cash movements & calculations
+        assertTrue(
+            SupabaseGlobalSettingsService.isSystemConfigCashMovement(
+                type = "SYSTEM_CONFIG",
+                concept = "DAGUS_GLOBAL_SETTINGS"
+            )
+        )
+        assertTrue(
+            SupabaseGlobalSettingsService.isSystemConfigCashMovement(
+                type = "INGRESO",
+                concept = "DAGUS_GLOBAL_SETTINGS"
+            )
+        )
+        assertFalse(
+            SupabaseGlobalSettingsService.isSystemConfigCashMovement(
+                type = "INGRESO",
+                concept = "Apertura de caja"
+            )
+        )
+
+        val rows = listOf(
+            Triple("SYSTEM_CONFIG", "DAGUS_GLOBAL_SETTINGS", 0.0),
+            Triple("INGRESO", "Venta mostrador", 120.0),
+            Triple("EGRESO", "Compra bolsas", 20.0)
+        )
+        val visible = SupabaseGlobalSettingsService.filterVisibleCashMovements(
+            items = rows,
+            typeSelector = { it.first },
+            conceptSelector = { it.second }
+        )
+        assertEquals(2, visible.size)
+        assertEquals(140.0, visible.sumOf { it.third }, 0.001)
+
+        // 2. Compress wide bitmap (600x300) to <= 260px width preserving aspect ratio (260x130)
+        val wideBmp = Bitmap.createBitmap(600, 300, Bitmap.Config.ARGB_8888)
+        wideBmp.eraseColor(Color.rgb(15, 35, 80))
+        val (compressedBytes, dataUri) = SupabaseGlobalSettingsService.compressLogoBitmapToBase64(wideBmp)
+        wideBmp.recycle()
+
+        assertTrue(dataUri.startsWith("data:image/"))
+        assertTrue(dataUri.contains(";base64,"))
+        val decodedBytes = SupabaseGlobalSettingsService.decodeLogoBase64ToBytes(dataUri)
+        assertNotNull(decodedBytes)
+        assertArrayEquals(compressedBytes, decodedBytes)
+        val decodedBmp = BitmapFactory.decodeByteArray(decodedBytes, 0, decodedBytes!!.size)
+        assertNotNull(decodedBmp)
+        assertTrue("Scaled logo width must be <= 260px", decodedBmp.width <= 260)
+        assertEquals(260, decodedBmp.width)
+        assertEquals(130, decodedBmp.height)
+        decodedBmp.recycle()
+
+        // 3. Parse Web row & merge Android changes while preserving unknown Web keys & max 2 users
+        val webRow = JSONObject().apply {
+            put("id", "cfg-row-1")
+            put("type", "SYSTEM_CONFIG")
+            put("concept", "DAGUS_GLOBAL_SETTINGS")
+            put(
+                "notes",
+                JSONObject().apply {
+                    put("webTheme", "corporate-navy")
+                    put("logoBase64", dataUri)
+                    put(
+                        "users",
+                        org.json.JSONArray().apply {
+                            put(
+                                JSONObject().apply {
+                                    put("id", "u-admin-1")
+                                    put("username", "admin")
+                                    put("name", "Germán Ayala")
+                                    put("role", "ADMIN")
+                                    put("password", "nuevaClave2026")
+                                }
+                            )
+                            put(
+                                JSONObject().apply {
+                                    put("id", "u-cashier-2")
+                                    put("username", "cajero")
+                                    put("name", "Caja Lucma")
+                                    put("role", "CAJERO")
+                                    put("password", "caja2026")
+                                }
+                            )
+                            put(
+                                JSONObject().apply {
+                                    put("id", "u-extra-3")
+                                    put("username", "extra3")
+                                    put("name", "Ignorado por limite 2")
+                                    put("role", "CAJERO")
+                                    put("password", "ignored")
+                                }
+                            )
+                        }
+                    )
+                }.toString()
+            )
+        }
+
+        val parsed = SupabaseGlobalSettingsService.parseGlobalSettingsRow(webRow)
+        assertNotNull(parsed)
+        assertEquals("cfg-row-1", parsed!!.rowId)
+        assertEquals("notes", parsed.payloadColumn)
+        assertEquals(dataUri, parsed.payload.logoBase64)
+        assertEquals(2, parsed.payload.users.size)
+        assertEquals("ADMINISTRADOR", parsed.payload.users[0].role)
+        assertEquals("nuevaClave2026", parsed.payload.users[0].plainPassword)
+
+        val merged = SupabaseGlobalSettingsService.buildMergedGlobalSettingsJson(
+            existingPayload = parsed.payload,
+            updateLogo = true,
+            newLogoBase64 = dataUri
+        )
+        assertEquals("corporate-navy", merged.getString("webTheme"))
+        assertEquals(dataUri, merged.getString("logo"))
+        assertEquals(dataUri, merged.getString("logoBase64"))
+        assertEquals(7, SupabaseRealtimeClient.WATCHED_TABLES.size)
+    }
+
+    @Test
+    fun `remote DAGUS_GLOBAL_SETTINGS logo cache and Web password updates persist offline in Room`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, DagusDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val tempLogoFile = File(context.cacheDir, "test-dagus-logo-${System.currentTimeMillis()}.png")
+        try {
+            val storage = RoomDagusStorageService(db.dagusDao(), logoCacheFile = tempLogoFile)
+            storage.initializeIfNeeded()
+
+            // 1. Apply remote Base64 logo into local cache & StoreSettingsEntity
+            val bmp = Bitmap.createBitmap(320, 160, Bitmap.Config.ARGB_8888)
+            bmp.eraseColor(Color.rgb(20, 90, 140))
+            val (_, dataUri) = SupabaseGlobalSettingsService.compressLogoBitmapToBase64(bmp)
+            bmp.recycle()
+
+            val settingsBefore = storage.observeSnapshot().first().settings
+            val logoApplied = storage.applyRemoteLogoToLocalCache(dataUri, settingsBefore, tempLogoFile)
+            assertTrue(logoApplied)
+            assertTrue(tempLogoFile.exists())
+            assertTrue(tempLogoFile.length() > 0L)
+
+            val settingsAfter = storage.observeSnapshot().first().settings
+            assertTrue(settingsAfter.logoUri.startsWith(tempLogoFile.absolutePath))
+
+            // ReceiptPrintService loads the cached logo cleanly (even with ?v= cache-bust query)
+            val loadedDataUri = ReceiptPrintService.loadStoreLogoDataUri(context, settingsAfter)
+            assertNotNull(loadedDataUri)
+            val loadedBytes = SupabaseGlobalSettingsService.decodeLogoBase64ToBytes(loadedDataUri)
+            assertNotNull(loadedBytes)
+            val loadedForReceipt = BitmapFactory.decodeByteArray(loadedBytes, 0, loadedBytes!!.size)
+            assertNotNull(loadedForReceipt)
+            assertEquals(260, loadedForReceipt.width)
+            loadedForReceipt.recycle()
+
+            // 2. Apply Web-updated user password via DAGUS_GLOBAL_SETTINGS into Room SQLite
+            val existingAdmin = storage.observeSnapshot().first().users.first { it.username == "admin" }
+            val remoteUsers = listOf(
+                com.example.dagus.data.service.GlobalSettingsUserDto(
+                    uuid = existingAdmin.uuid,
+                    username = "admin",
+                    displayName = "Admin Web Sincronizado",
+                    role = "ADMIN",
+                    plainPassword = "WebPassword99",
+                    isActive = true,
+                    updatedAtMillis = System.currentTimeMillis() + 60_000L
+                )
+            )
+            val usersApplied = storage.applyGlobalSettingsUsers(remoteUsers, System.currentTimeMillis() + 60_000L)
+            assertTrue(usersApplied)
+
+            // Offline login succeeds with new Web password and rejects old default password
+            val authNew = storage.authenticateUser("admin", "WebPassword99")
+            assertTrue(authNew.isSuccess)
+            val authedUser = authNew.getOrThrow()
+            assertEquals("Admin Web Sincronizado", authedUser.displayName)
+            assertEquals("ADMINISTRADOR", authedUser.role)
+            assertTrue(storage.authenticateUser("admin", "dagus2026").isFailure)
+        } finally {
+            tempLogoFile.delete()
+            db.close()
+        }
+    }
+
+    @Test
+    fun `receipt Obs hides technical JSON metadata and wraps manual observations in 80mm and A4`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val settings = StoreSettingsEntity(
+            tradeName = "DAGUS",
+            razonSocial = "AYALA LOPEZ GERMAN NILO",
+            ruc = "10324862281",
+            address = "Plaza de armas s/n - Lucma"
+        )
+
+        // 1. Technical JSON with no manual note -> Obs: must be completely hidden
+        val techOnlyJson = """{"doc_kind":"BOLETA","sunat_totals":{"op_gravada":84.75,"igv_18":15.25,"total":100.0},"sunat_accepted":true,"deduct_stock_on_dispatch":true}"""
+        assertEquals("", DocumentNotesHelper.extractManualObservation(techOnlyJson))
+
+        // 2. Technical JSON with user_note or observacion -> extract ONLY manual note
+        val withUserNoteJson = """{"doc_kind":"FACTURA","sunat_totals":{"total":50.0},"user_note":"Entregar en puerta lateral antes de las 5pm"}"""
+        assertEquals("Entregar en puerta lateral antes de las 5pm", DocumentNotesHelper.extractManualObservation(withUserNoteJson))
+
+        val withObservacionJson = """{"doc_kind":"NOTA_VENTA","sunat_accepted":false,"observacion":"Cliente recoge mañana"}"""
+        assertEquals("Cliente recoge mañana", DocumentNotesHelper.extractManualObservation(withObservacionJson))
+
+        // 3. Truncated/malformed technical JSON never leaks raw JSON
+        val truncatedTech = """{"doc_kind":"BOLETA","sunat_totals":{"op_gravada":10"""
+        assertEquals("", DocumentNotesHelper.extractManualObservation(truncatedTech))
+
+        val baseSale = SaleEntity(
+            id = 91L,
+            series = "B001",
+            correlative = 40,
+            fullNumber = "B001-000040",
+            documentTypeLabel = "BOLETA DE VENTA",
+            customerDocType = "DNI",
+            customerDocNumber = "44556677",
+            customerName = "LUIS RAMIREZ",
+            totalAmount = 100.0,
+            amountReceived = 100.0,
+            changeGiven = 0.0,
+            notes = techOnlyJson
+        )
+        val item = SaleItemEntity(
+            saleId = 91L, productId = 1L, variantId = 1L,
+            description = "Arroz Extra", variantName = "Saco", unitCode = "BG",
+            quantity = 1.0, catalogUnitPrice = 100.0, appliedUnitPrice = 100.0,
+            isPriceEdited = false, isFreeSale = false, conversionFactor = 1.0, subtotal = 100.0
+        )
+
+        val saleNoManual = SaleWithItems(sale = baseSale, items = listOf(item))
+        val html80NoObs = ReceiptPrintService.buildThermal80mmHtml(saleNoManual, settings, null)
+        val htmlA4NoObs = ReceiptPrintService.buildA4Html(saleNoManual, settings, null)
+        assertFalse("80mm HTML should not render Obs: for technical-only JSON", html80NoObs.contains("Obs:"))
+        assertFalse("80mm HTML should never leak doc_kind", html80NoObs.contains("doc_kind"))
+        assertFalse("A4 HTML should not render Obs: for technical-only JSON", htmlA4NoObs.contains("Obs:"))
+        assertFalse("A4 HTML should never leak sunat_totals", htmlA4NoObs.contains("sunat_totals"))
+
+        val saleWithManual = SaleWithItems(sale = baseSale.copy(notes = withUserNoteJson), items = listOf(item))
+        val html80WithObs = ReceiptPrintService.buildThermal80mmHtml(saleWithManual, settings, null)
+        val htmlA4WithObs = ReceiptPrintService.buildA4Html(saleWithManual, settings, null)
+        assertTrue(html80WithObs.contains("Obs:"))
+        assertTrue(html80WithObs.contains("Entregar en puerta lateral antes de las 5pm"))
+        assertTrue(html80WithObs.contains("overflow-wrap: anywhere"))
+        assertFalse(html80WithObs.contains("sunat_totals"))
+        assertTrue(htmlA4WithObs.contains("Obs:"))
+        assertTrue(htmlA4WithObs.contains("Entregar en puerta lateral antes de las 5pm"))
+
+        // Native PDF generation succeeds cleanly with long manual observation
+        val longManualSale = SaleWithItems(
+            sale = baseSale.copy(notes = """{"doc_kind":"BOLETA","observacion":"Entregar con boleta fisica en almacen secundario calle independencia cuadra cuatro referencia frente a la plaza"}"""),
+            items = listOf(item)
+        )
+        val pdf80 = ReceiptPrintService.generateReceiptPdfBytes(context, longManualSale, settings, ReceiptPrintFormat.THERMAL_80MM)
+        val pdfA4 = ReceiptPrintService.generateReceiptPdfBytes(context, longManualSale, settings, ReceiptPrintFormat.SHEET_A4)
+        assertTrue(pdf80.bytes.isNotEmpty())
+        assertTrue(pdfA4.bytes.isNotEmpty())
+    }
+
+    @Test
+    fun `tablet login trims username case-insensitively, keeps password exact, and cloud users override default seed`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, DagusDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val storage = RoomDagusStorageService(db.dagusDao())
+            storage.initializeIfNeeded()
+
+            // Offline fallback login trims username & ignores case, but keeps password exact
+            assertTrue(storage.authenticateUser("  AdMiN  ", "dagus2026").isSuccess)
+            assertTrue(storage.authenticateUser("admin", " dagus2026 ").isFailure)
+            assertTrue(storage.authenticateUser("admin", "DAGUS2026").isFailure)
+
+            // Even if remote Web user has an older timestamp than local clock, preferRemote/defaultSeed applies it
+            val olderRemoteTs = 1_700_000_000_000L
+            val applied = storage.applyGlobalSettingsUsers(
+                remoteUsers = listOf(
+                    com.example.dagus.data.service.GlobalSettingsUserDto(
+                        uuid = "web-admin-uuid",
+                        username = "admin",
+                        displayName = "Germán Admin",
+                        role = "ADMIN",
+                        plainPassword = "ClaveWebExacta#1",
+                        isActive = true,
+                        updatedAtMillis = olderRemoteTs
+                    ),
+                    com.example.dagus.data.service.GlobalSettingsUserDto(
+                        uuid = "web-cajero-uuid",
+                        username = "caja1",
+                        displayName = "Caja Principal",
+                        role = "CAJERO",
+                        plainPassword = "CajaExacta22",
+                        isActive = true,
+                        updatedAtMillis = olderRemoteTs
+                    )
+                ),
+                payloadUpdatedAtMillis = olderRemoteTs,
+                preferRemote = true
+            )
+            assertTrue(applied)
+            assertTrue(storage.authenticateUser("  ADMIN ", "ClaveWebExacta#1").isSuccess)
+            assertTrue(storage.authenticateUser("Caja1 ", "CajaExacta22").isSuccess)
+            assertTrue(storage.authenticateUser("admin", "dagus2026").isFailure)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `variant conversion factor calculator computes variant divided by base rounded to 4 decimals`() {
+        val f1 = com.example.dagus.ui.screens.calculateVariantConversionFactor("50", "1")
+        assertNotNull(f1)
+        assertEquals(0.02, f1!!, 0.00001)
+        assertEquals("0.02", com.example.dagus.ui.screens.formatConversionFactor(f1))
+
+        val f2 = com.example.dagus.ui.screens.calculateVariantConversionFactor("50", "11.5")
+        assertNotNull(f2)
+        assertEquals(0.23, f2!!, 0.00001)
+        assertEquals("0.23", com.example.dagus.ui.screens.formatConversionFactor(f2))
+
+        val f3 = com.example.dagus.ui.screens.calculateVariantConversionFactor("42.5", "1")
+        assertNotNull(f3)
+        assertEquals(0.0235, f3!!, 0.00001)
+        assertEquals("0.0235", com.example.dagus.ui.screens.formatConversionFactor(f3))
+
+        val f4 = com.example.dagus.ui.screens.calculateVariantConversionFactor("3", "1")
+        assertNotNull(f4)
+        assertEquals(0.3333, f4!!, 0.00001)
+        assertEquals("0.3333", com.example.dagus.ui.screens.formatConversionFactor(f4))
+
+        val fComma = com.example.dagus.ui.screens.calculateVariantConversionFactor("24", "6")
+        assertNotNull(fComma)
+        assertEquals("0.25", com.example.dagus.ui.screens.formatConversionFactor(fComma!!))
+
+        assertNull(com.example.dagus.ui.screens.calculateVariantConversionFactor("0", "5"))
+        assertNull(com.example.dagus.ui.screens.calculateVariantConversionFactor("50", "0"))
+        assertNull(com.example.dagus.ui.screens.calculateVariantConversionFactor("-10", "2"))
+        assertNull(com.example.dagus.ui.screens.calculateVariantConversionFactor("abc", "1"))
+    }
+
+    @Test
+    fun `yape detector parses official notifications, builds YAPE_ALERT JSON, excludes from cash audits, and handles Realtime`() = runBlocking {
+        // 1. Strict package filter: ignore non-Yape packages
+        assertNull(
+            com.example.dagus.data.service.YapePaymentParser.parseNotification(
+                packageName = "com.whatsapp",
+                title = "Yape",
+                text = "Juan Perez te envió un pago por S/ 45.00"
+            )
+        )
+
+        // 2. Standard incoming Yape notification: "<Nombre> te envió un pago por S/ XX.XX"
+        val p1 = com.example.dagus.data.service.YapePaymentParser.parseNotification(
+            packageName = "com.bcp.innovacxion.yapeapp",
+            title = "Confirmación de Pago",
+            text = "Juan Perez te envió un pago por S/ 45.00. El cód. de seguridad es: 123",
+            timestampMillis = 1_765_000_000_000L
+        )
+        assertNotNull(p1)
+        assertEquals("Juan Perez", p1!!.sender)
+        assertEquals(45.0, p1.amount, 0.001)
+        assertEquals("💰 Yape recibido: S/ 45.00 — Juan Perez", p1.bannerTitle())
+
+        // 3. Variant with thousands comma and "Yape!" prefix
+        val p2 = com.example.dagus.data.service.YapePaymentParser.parseNotification(
+            packageName = "com.bcp.innovacxion.yapeapp",
+            title = "Yape",
+            text = "Yape! MARIA LOPEZ te envió un pago por S/ 1,250.50"
+        )
+        assertNotNull(p2)
+        assertEquals("MARIA LOPEZ", p2!!.sender)
+        assertEquals(1250.5, p2.amount, 0.001)
+
+        // 4. "Recibiste un yapeo de <Nombre> por S/ XX.XX"
+        val p3 = com.example.dagus.data.service.YapePaymentParser.parseNotification(
+            packageName = "com.bcp.innovacxion.yapeapp",
+            title = "¡Recibiste un yapeo!",
+            text = "Recibiste un yapeo de Carlos Mendoza por S/ 18.50"
+        )
+        assertNotNull(p3)
+        assertEquals("Carlos Mendoza", p3!!.sender)
+        assertEquals(18.5, p3.amount, 0.001)
+
+        // 5. "Recibiste S/ XX.XX de <Nombre>"
+        val p4 = com.example.dagus.data.service.YapePaymentParser.parseNotification(
+            packageName = "com.bcp.innovacxion.yapeapp",
+            title = "Yape",
+            text = "Recibiste S/ 25.00 de Ana Torres"
+        )
+        assertNotNull(p4)
+        assertEquals("Ana Torres", p4!!.sender)
+        assertEquals(25.0, p4.amount, 0.001)
+
+        // 6. Reject outgoing transfers & promotional/OTP notifications
+        assertNull(
+            com.example.dagus.data.service.YapePaymentParser.parseNotification(
+                packageName = "com.bcp.innovacxion.yapeapp",
+                title = "Yape",
+                text = "Yapeaste S/ 20.00 a Pedro Castillo"
+            )
+        )
+        assertNull(
+            com.example.dagus.data.service.YapePaymentParser.parseNotification(
+                packageName = "com.bcp.innovacxion.yapeapp",
+                title = "Yape",
+                text = "Tu código de verificación es 654321"
+            )
+        )
+
+        // 7. Verify Supabase movimientos_caja insert payload schema
+        val yapeService = com.example.dagus.data.service.SupabaseYapeAlertService()
+        val insertPayload = yapeService.buildInsertPayload(p1)
+        assertEquals("YAPE_ALERT", insertPayload.getString("type"))
+        assertEquals(45.0, insertPayload.getDouble("amount"), 0.001)
+        val conceptJson = JSONObject(insertPayload.getString("concept"))
+        assertEquals("Juan Perez", conceptJson.getString("sender"))
+        assertEquals(45.0, conceptJson.getDouble("amount"), 0.001)
+        assertEquals(false, conceptJson.getBoolean("applied"))
+        assertTrue(conceptJson.getString("raw").contains("S/ 45.00"))
+
+        // 8. Verify YAPE_ALERT is excluded from cash register audits alongside SYSTEM_CONFIG
+        val cashRows = listOf(
+            Triple("SYSTEM_CONFIG", "DAGUS_GLOBAL_SETTINGS", 0.0),
+            Triple("YAPE_ALERT", insertPayload.getString("concept"), 45.0),
+            Triple("INGRESO", "Venta efectivo", 100.0),
+            Triple("EGRESO", "Gasto movilidad", 15.0)
+        )
+        val visibleCash = SupabaseGlobalSettingsService.filterVisibleCashMovements(
+            items = cashRows,
+            typeSelector = { it.first },
+            conceptSelector = { it.second }
+        )
+        assertEquals(2, visibleCash.size)
+        assertEquals(115.0, visibleCash.sumOf { it.third }, 0.001)
+
+        // 9. Verify Supabase Realtime YAPE_ALERT channel subscription & incoming postgres_changes parsing
+        val yapeJoin = JSONObject(SupabaseRealtimeClient.buildYapeAlertPhxJoinPayload("anon123", "2"))
+        assertEquals(SupabaseRealtimeClient.YAPE_CHANNEL_TOPIC, yapeJoin.getString("topic"))
+        val yapeChange = yapeJoin.getJSONObject("payload")
+            .getJSONObject("config")
+            .getJSONArray("postgres_changes")
+            .getJSONObject(0)
+        assertEquals("INSERT", yapeChange.getString("event"))
+        assertEquals("movimientos_caja", yapeChange.getString("table"))
+        assertEquals("type=eq.YAPE_ALERT", yapeChange.getString("filter"))
+
+        var receivedRemoteAlert: com.example.dagus.data.service.YapePaymentAlert? = null
+        var remoteTableSyncCount = 0
+        val rtClient = SupabaseRealtimeClient(
+            scope = this,
+            onRemoteTableChanged = { remoteTableSyncCount++ },
+            onYapeAlertReceived = { receivedRemoteAlert = it }
+        )
+        val realtimeMsg = JSONObject().apply {
+            put("topic", SupabaseRealtimeClient.YAPE_CHANNEL_TOPIC)
+            put("event", "postgres_changes")
+            put(
+                "payload",
+                JSONObject().apply {
+                    put(
+                        "data",
+                        JSONObject().apply {
+                            put("table", "movimientos_caja")
+                            put("type", "INSERT")
+                            put(
+                                "record",
+                                JSONObject().apply {
+                                    put("id", "9012")
+                                    put("type", "YAPE_ALERT")
+                                    put("amount", 45.0)
+                                    put("concept", insertPayload.getString("concept"))
+                                }
+                            )
+                        }
+                    )
+                }
+            )
+        }.toString()
+        rtClient.handleIncomingMessage(realtimeMsg)
+        assertNotNull(receivedRemoteAlert)
+        assertEquals("9012", receivedRemoteAlert!!.id)
+        assertEquals("Juan Perez", receivedRemoteAlert!!.sender)
+        assertEquals(45.0, receivedRemoteAlert!!.amount, 0.001)
+        assertEquals(0, remoteTableSyncCount)
+    }
+
+    @Test
+    fun `persistent session stores user_id username name role until explicit clear and GitHub updater parses latest APK release`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+
+        // 1. Persistent user session across app restarts / switching apps
+        com.example.dagus.data.service.SessionPersistenceStore.clear(context)
+        assertNull(com.example.dagus.data.service.SessionPersistenceStore.load(context))
+
+        val admin = com.example.dagus.data.local.PosUserEntity(
+            id = 42L,
+            uuid = "uuid-admin-42",
+            username = "admin",
+            displayName = "Germán Ayala",
+            role = "ADMINISTRADOR",
+            passwordHash = "hash",
+            isActive = true
+        )
+        com.example.dagus.data.service.SessionPersistenceStore.save(context, admin)
+
+        val restored = com.example.dagus.data.service.SessionPersistenceStore.load(context)
+        assertNotNull(restored)
+        assertEquals(42L, restored!!.userId)
+        assertEquals("admin", restored.username)
+        assertEquals("Germán Ayala", restored.name)
+        assertEquals("ADMINISTRADOR", restored.role)
+        val restoredEntity = restored.toPosUserEntity()
+        assertEquals("Germán Ayala", restoredEntity.displayName)
+        assertEquals("ADMINISTRADOR", restoredEntity.role)
+
+        // Cleared ONLY on explicit logout
+        com.example.dagus.data.service.SessionPersistenceStore.clear(context)
+        assertNull(com.example.dagus.data.service.SessionPersistenceStore.load(context))
+
+        // 2. GitHub Releases latest APK parser & version/date comparator
+        assertEquals(
+            "https://api.github.com/repos/DAyalaVillavicencio/DAGUS_POS/releases/tags/latest",
+            com.example.dagus.data.service.AppUpdaterService.GITHUB_LATEST_RELEASE_URL
+        )
+        assertTrue(
+            com.example.dagus.data.service.AppUpdaterService.isAllowedGitHubDownloadUrl(
+                "https://github.com/DAyalaVillavicencio/DAGUS_POS/releases/download/latest/app-debug.apk"
+            )
+        )
+        assertFalse(
+            com.example.dagus.data.service.AppUpdaterService.isAllowedGitHubDownloadUrl(
+                "http://evil.example.com/app-debug.apk"
+            )
+        )
+
+        val releaseJson = """
+            {
+              "tag_name": "latest",
+              "name": "DAGUS POS v1.5 (Build 6)",
+              "body": "Detector Yape y mejoras POS",
+              "published_at": "2026-12-10T10:00:00Z",
+              "assets": [
+                {
+                  "name": "checksums.txt",
+                  "size": 120,
+                  "updated_at": "2026-12-11T18:00:00Z",
+                  "browser_download_url": "https://github.com/DAyalaVillavicencio/DAGUS_POS/releases/download/latest/checksums.txt"
+                },
+                {
+                  "name": "app-debug.apk",
+                  "size": 18500000,
+                  "updated_at": "2026-12-11T21:30:00Z",
+                  "browser_download_url": "https://github.com/DAyalaVillavicencio/DAGUS_POS/releases/download/latest/app-debug.apk"
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = com.example.dagus.data.service.AppUpdaterService.parseGitHubReleaseJson(releaseJson)
+        assertNotNull(parsed)
+        assertEquals("app-debug.apk", parsed!!.assetName)
+        assertEquals(
+            "https://github.com/DAyalaVillavicencio/DAGUS_POS/releases/download/latest/app-debug.apk",
+            parsed.downloadUrl
+        )
+        assertTrue(parsed.updatedAtMillis > 0L)
+        assertTrue(
+            com.example.dagus.data.service.AppUpdaterService.isRemoteReleaseNewer(
+                remote = parsed,
+                installedTimeMillis = parsed.updatedAtMillis - 3_600_000L,
+                installedVersionName = "1.4",
+                installedVersionCode = 5
+            )
+        )
+        assertFalse(
+            com.example.dagus.data.service.AppUpdaterService.isRemoteReleaseNewer(
+                remote = parsed.copy(releaseName = "DAGUS POS v1.4", body = ""),
+                installedTimeMillis = parsed.updatedAtMillis + 60_000L,
+                installedVersionName = "1.4",
+                installedVersionCode = 5
+            )
+        )
+    }
 }
+
 
 

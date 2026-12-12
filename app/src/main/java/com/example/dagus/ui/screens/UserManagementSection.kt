@@ -7,10 +7,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.CloudSync
@@ -337,6 +341,7 @@ fun UserManagementSection(
     deletingUser?.let { target ->
         AlertDialog(
             onDismissRequest = { deletingUser = null },
+            modifier = Modifier.widthIn(max = 560.dp),
             title = { Text("Eliminar Usuario") },
             text = {
                 Text("¿Deseas eliminar a ${target.displayName} (@${target.username})? Esto liberará el cupo para registrar otro usuario.")
@@ -382,6 +387,7 @@ private fun UserFormDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier.widthIn(max = 560.dp).imePadding(),
         title = {
             Text(
                 text = if (existing == null) "Crear Segundo Usuario" else "Editar Usuario",
@@ -390,7 +396,10 @@ private fun UserFormDialog(
             )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 OutlinedTextField(
                     value = displayName,
                     onValueChange = { displayName = it; inlineError = null },

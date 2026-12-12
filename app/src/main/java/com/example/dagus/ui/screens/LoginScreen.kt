@@ -24,6 +24,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Login
@@ -42,6 +43,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -55,6 +57,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -78,6 +81,7 @@ fun LoginScreen(
     authState: AuthSessionState,
     onLogin: (username: String, password: String, rememberMe: Boolean) -> Unit,
     onClearError: () -> Unit,
+    onSyncUsersFromCloud: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var username by rememberSaveable { mutableStateOf("") }
@@ -86,7 +90,9 @@ fun LoginScreen(
     var rememberMe by rememberSaveable { mutableStateOf(true) }
 
     val submitLogin = {
-        onLogin(username, password, rememberMe)
+        val cleanUser = username.trim()
+        if (cleanUser != username) username = cleanUser
+        onLogin(cleanUser, password, rememberMe)
     }
 
     Box(
@@ -202,6 +208,8 @@ fun LoginScreen(
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(
                             keyboardType = KeyboardType.Text,
+                            capitalization = KeyboardCapitalization.None,
+                            autoCorrectEnabled = false,
                             imeAction = ImeAction.Next
                         ),
                         shape = RoundedCornerShape(14.dp),
@@ -327,12 +335,82 @@ fun LoginScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = "Acceso inicial: usuario admin • clave dagus2026\n(Puedes cambiarla luego en Configuración → Usuarios)",
+                            text = "Acceso inicial sin internet: usuario admin • clave dagus2026\n(Puedes cambiarla luego en Configuración → Usuarios)",
                             style = MaterialTheme.typography.labelSmall,
                             color = DagusNavy,
                             textAlign = TextAlign.Center,
                             modifier = Modifier.padding(10.dp)
                         )
+                    }
+
+                    // Discreet manual cloud users sync link + real connection diagnostic
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        TextButton(
+                            onClick = onSyncUsersFromCloud,
+                            enabled = !authState.isSyncingUsers && !authState.isAuthenticating,
+                            modifier = Modifier.testTag("login_sync_users_button")
+                        ) {
+                            if (authState.isSyncingUsers) {
+                                CircularProgressIndicator(
+                                    color = DagusNavy,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "Sincronizando usuarios desde la nube...",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = DagusNavy
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.CloudSync,
+                                    contentDescription = "Sincronizar usuarios desde la nube ahora",
+                                    tint = DagusNavy,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "Sincronizar usuarios desde la nube ahora",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = DagusNavy,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+
+                        if (!authState.syncStatusMessage.isNullOrBlank() || !authState.syncErrorDetail.isNullOrBlank()) {
+                            val hasErr = !authState.syncErrorDetail.isNullOrBlank()
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 6.dp)
+                                    .testTag("login_sync_diagnostic")
+                            ) {
+                                if (!authState.syncStatusMessage.isNullOrBlank()) {
+                                    Text(
+                                        text = authState.syncStatusMessage,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (hasErr) RedCritical else EmeraldPrimary,
+                                        textAlign = TextAlign.Center,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
+                                if (hasErr) {
+                                    Text(
+                                        text = "Detalle: ${authState.syncErrorDetail}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = RedOnContainer,
+                                        textAlign = TextAlign.Center
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }

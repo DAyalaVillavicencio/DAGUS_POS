@@ -198,7 +198,7 @@ object DagusDemoSeeder {
                     role = "ADMINISTRADOR",
                     passwordHash = PasswordSecurity.hashPassword("dagus2026"),
                     isActive = true,
-                    updatedAtMillis = System.currentTimeMillis()
+                    updatedAtMillis = 0L
                 )
             )
         }

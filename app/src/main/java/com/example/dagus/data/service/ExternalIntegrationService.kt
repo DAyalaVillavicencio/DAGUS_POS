@@ -201,6 +201,43 @@ class ExternalIntegrationService {
         return rawUrl
     }
 
+    private fun sanitizeApisPeruText(raw: String): String {
+        val trimmed = raw.trim()
+        return if (
+            trimmed.isEmpty() ||
+            trimmed.equals("null", ignoreCase = true) ||
+            trimmed.all { it == '-' }
+        ) {
+            ""
+        } else {
+            trimmed
+        }
+    }
+
+    internal fun buildRucFiscalAddress(
+        direccionRaw: String,
+        distritoRaw: String,
+        provinciaRaw: String,
+        departamentoRaw: String
+    ): String {
+        val baseDir = sanitizeApisPeruText(direccionRaw)
+        if (baseDir.isEmpty()) return ""
+
+        val ubigeoParts = listOf(
+            sanitizeApisPeruText(distritoRaw),
+            sanitizeApisPeruText(provinciaRaw),
+            sanitizeApisPeruText(departamentoRaw)
+        )
+            .filter { part -> part.isNotEmpty() && !baseDir.contains(part, ignoreCase = true) }
+            .distinctBy { it.lowercase(Locale.ROOT) }
+
+        return if (ubigeoParts.isEmpty()) {
+            baseDir
+        } else {
+            "$baseDir - ${ubigeoParts.joinToString(", ")}"
+        }
+    }
+
     internal fun parseApisPeruResponse(jsonStr: String, docType: CustomerDocType): CustomerLookupResult {
         if (jsonStr.isBlank()) {
             return CustomerLookupResult(success = false, errorMessage = "DNI/RUC no encontrado")
@@ -216,14 +253,14 @@ class ExternalIntegrationService {
         val obj = root.optJSONObject("data") ?: root
 
         if (docType == CustomerDocType.DNI) {
-            val nombres = obj.optString("nombres").trim()
-            val pat = obj.optString("apellidoPaterno").trim()
-            val mat = obj.optString("apellidoMaterno").trim()
+            val nombres = sanitizeApisPeruText(obj.optString("nombres"))
+            val pat = sanitizeApisPeruText(obj.optString("apellidoPaterno"))
+            val mat = sanitizeApisPeruText(obj.optString("apellidoMaterno"))
             val fullName = listOf(nombres, pat, mat)
                 .filter { it.isNotEmpty() }
                 .joinToString(" ")
-                .ifBlank { obj.optString("nombreCompleto").trim() }
-                .ifBlank { obj.optString("nombre").trim() }
+                .ifBlank { sanitizeApisPeruText(obj.optString("nombreCompleto")) }
+                .ifBlank { sanitizeApisPeruText(obj.optString("nombre")) }
 
             if (fullName.isBlank()) {
                 return CustomerLookupResult(success = false, errorMessage = "DNI no encontrado")
@@ -231,38 +268,29 @@ class ExternalIntegrationService {
             return CustomerLookupResult(
                 success = true,
                 name = fullName,
-                address = obj.optString("direccion").trim(),
+                // En DNI se mantiene el campo dirección libre para ingreso manual opcional
+                address = "",
                 fromCache = false,
                 sourceLabel = "Consultado en vivo (APIsPeru RENIEC)"
             )
         } else {
-            val razonSocial = obj.optString("razonSocial").trim()
-                .ifBlank { obj.optString("nombre_o_razon_social").trim() }
-                .ifBlank { obj.optString("nombre").trim() }
+            val razonSocial = sanitizeApisPeruText(obj.optString("razonSocial"))
+                .ifBlank { sanitizeApisPeruText(obj.optString("nombre_o_razon_social")) }
+                .ifBlank { sanitizeApisPeruText(obj.optString("nombre")) }
 
             if (razonSocial.isBlank()) {
                 return CustomerLookupResult(success = false, errorMessage = "RUC no encontrado")
             }
 
-            val baseDir = obj.optString("direccion").trim()
-                .takeUnless { it == "-" || it.equals("null", ignoreCase = true) }
-                .orEmpty()
-            val distrito = obj.optString("distrito").trim().takeUnless { it == "-" || it.equals("null", true) }.orEmpty()
-            val provincia = obj.optString("provincia").trim().takeUnless { it == "-" || it.equals("null", true) }.orEmpty()
-            val departamento = obj.optString("departamento").trim().takeUnless { it == "-" || it.equals("null", true) }.orEmpty()
+            val fullAddress = buildRucFiscalAddress(
+                direccionRaw = obj.optString("direccion"),
+                distritoRaw = obj.optString("distrito"),
+                provinciaRaw = obj.optString("provincia"),
+                departamentoRaw = obj.optString("departamento")
+            )
 
-            val ubigeoParts = listOf(distrito, provincia, departamento)
-                .filter { part -> part.isNotEmpty() && !baseDir.contains(part, ignoreCase = true) }
-            val fullAddress = buildString {
-                if (baseDir.isNotEmpty()) append(baseDir)
-                if (ubigeoParts.isNotEmpty()) {
-                    if (isNotEmpty()) append(" - ")
-                    append(ubigeoParts.joinToString(", "))
-                }
-            }
-
-            val estado = obj.optString("estado").trim().takeUnless { it.equals("null", true) }.orEmpty()
-            val condicion = obj.optString("condicion").trim().takeUnless { it.equals("null", true) }.orEmpty()
+            val estado = sanitizeApisPeruText(obj.optString("estado"))
+            val condicion = sanitizeApisPeruText(obj.optString("condicion"))
 
             return CustomerLookupResult(
                 success = true,

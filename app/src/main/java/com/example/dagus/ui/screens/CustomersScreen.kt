@@ -3,6 +3,7 @@ package com.example.dagus.ui.screens
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -10,10 +11,15 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -285,20 +291,45 @@ fun CustomersScreen(
                 }
             }
         } else {
-            LazyColumn(
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.fillMaxSize()
+            BoxWithConstraints(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
             ) {
-                items(filteredCustomers, key = { it.docNumber }) { customer ->
-                    CustomerDirectoryCard(
-                        customer = customer,
-                        onUseInPos = { onUseCustomerInPos(customer) },
-                        onEdit = { editingCustomer = customer },
-                        onDelete = { deletingCustomer = customer }
-                    )
+                if (maxWidth >= 680.dp) {
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(2),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        gridItems(filteredCustomers, key = { it.docNumber }) { customer ->
+                            CustomerDirectoryCard(
+                                customer = customer,
+                                onUseInPos = { onUseCustomerInPos(customer) },
+                                onEdit = { editingCustomer = customer },
+                                onDelete = { deletingCustomer = customer }
+                            )
+                        }
+                    }
+                } else {
+                    LazyColumn(
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        items(filteredCustomers, key = { it.docNumber }) { customer ->
+                            CustomerDirectoryCard(
+                                customer = customer,
+                                onUseInPos = { onUseCustomerInPos(customer) },
+                                onEdit = { editingCustomer = customer },
+                                onDelete = { deletingCustomer = customer }
+                            )
+                        }
+                        item { Spacer(Modifier.height(16.dp)) }
+                    }
                 }
-                item { Spacer(Modifier.height(16.dp)) }
             }
         }
     }
@@ -362,6 +393,7 @@ fun CustomersScreen(
     deletingCustomer?.let { target ->
         AlertDialog(
             onDismissRequest = { deletingCustomer = null },
+            modifier = Modifier.widthIn(max = 560.dp),
             title = { Text("Eliminar cliente") },
             text = {
                 Text("¿Eliminar a ${target.fullName} (${target.docType} ${target.docNumber}) del registro local y Supabase?")
@@ -574,6 +606,7 @@ private fun CustomerFormDialog(
     var fromCache by remember { mutableStateOf(false) }
     var lookupFeedback by remember { mutableStateOf<String?>(null) }
     var lookupError by remember { mutableStateOf<String?>(null) }
+    var lastLookedUpDoc by remember(initialCustomer) { mutableStateOf(initialCustomer?.docNumber) }
 
     fun triggerLookup(forceRefresh: Boolean) {
         val clean = docNumber.filter { it.isDigit() }
@@ -587,8 +620,22 @@ private fun CustomerFormDialog(
         onLookup(clean, forceRefresh) { res ->
             isLookingUp = false
             if (res.success) {
+                val isSameDoc = lastLookedUpDoc == clean
                 fullName = res.name
-                if (res.address.isNotBlank()) address = res.address
+                if (clean.length == 11) {
+                    if (res.address.isNotBlank()) {
+                        address = res.address
+                    } else if (!isSameDoc && initialCustomer == null) {
+                        address = ""
+                    }
+                } else {
+                    if (res.fromCache && res.address.isNotBlank()) {
+                        address = res.address
+                    } else if (!isSameDoc && initialCustomer == null) {
+                        address = ""
+                    }
+                }
+                lastLookedUpDoc = clean
                 if (res.whatsapp.isNotBlank() && whatsapp.isBlank()) whatsapp = res.whatsapp
                 sunatEstado = res.sunatEstado
                 sunatCondicion = res.sunatCondicion
@@ -618,6 +665,7 @@ private fun CustomerFormDialog(
 
     AlertDialog(
         onDismissRequest = { if (!isSaving) onDismiss() },
+        modifier = Modifier.widthIn(max = 560.dp).imePadding(),
         title = {
             Text(
                 text = if (initialCustomer == null) "Nuevo Cliente (DNI / RUC)" else "Editar Cliente",
@@ -785,6 +833,15 @@ private fun CustomerFormDialog(
                     value = address,
                     onValueChange = { address = it },
                     label = { Text(if (isRuc) "Dirección Fiscal" else "Dirección (opcional)") },
+                    placeholder = {
+                        Text(
+                            if (isRuc) {
+                                "Autocompletada por SUNAT o ingresa manualmente"
+                            } else {
+                                "Dirección del cliente (opcional)"
+                            }
+                        )
+                    },
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()

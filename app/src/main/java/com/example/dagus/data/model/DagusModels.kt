@@ -300,11 +300,87 @@ object DocumentNotesHelper {
         }.toString()
     }
 
+    private val TECHNICAL_NOTE_MARKERS = listOf(
+        "doc_kind",
+        "sunat_totals",
+        "sunat_accepted",
+        "deduct_stock_on_dispatch",
+        "sunat_billing",
+        "dispatch_guide",
+        "cdr_description"
+    )
+
+    private val MANUAL_NOTE_KEYS = listOf(
+        "user_note",
+        "user_notes",
+        "observacion",
+        "observaciones",
+        "userNote",
+        "manual_note"
+    )
+
+    /**
+     * Extracts ONLY a user-authored manual observation from `sale.notes`.
+     * If `notes` contains technical JSON metadata (`doc_kind`, `sunat_totals`,
+     * `sunat_accepted`, `deduct_stock_on_dispatch`, etc.), extracts only `user_note` /
+     * `user_notes` / `observacion` if present; otherwise returns an empty string so
+     * technical JSON is never rendered on receipts or PDFs.
+     */
+    fun extractManualObservation(rawNotes: String?): String {
+        val clean = rawNotes?.trim().orEmpty()
+        if (clean.isEmpty()) return ""
+
+        val lower = clean.lowercase(Locale.ROOT)
+        val hasTechnicalMarkers = TECHNICAL_NOTE_MARKERS.any { marker ->
+            lower.contains("\"$marker\"") || lower.contains(marker)
+        }
+        val looksLikeJson = (clean.startsWith("{") && clean.endsWith("}")) ||
+            (clean.startsWith("[") && clean.endsWith("]")) ||
+            (clean.startsWith("{") && hasTechnicalMarkers)
+
+        if (looksLikeJson) {
+            val parsedObj = runCatching { org.json.JSONObject(clean) }.getOrNull()
+            if (parsedObj != null) {
+                for (key in MANUAL_NOTE_KEYS) {
+                    if (!parsedObj.has(key) || parsedObj.isNull(key)) continue
+                    val value = parsedObj.optString(key, "").trim()
+                    if (value.isNotEmpty() && !value.equals("null", ignoreCase = true)) {
+                        // Guard against nested technical JSON inside a note field
+                        val nested = extractManualObservation(value)
+                        if (nested.isNotEmpty()) return nested
+                    }
+                }
+                return ""
+            }
+            // Malformed/truncated JSON with technical metadata: try regex rescue of manual note, never leak raw JSON
+            if (hasTechnicalMarkers) {
+                val rescueRegex = Regex(
+                    "\"(?:user_note|user_notes|observacion|observaciones|userNote|manual_note)\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"",
+                    RegexOption.IGNORE_CASE
+                )
+                val rescued = rescueRegex.find(clean)?.groupValues?.getOrNull(1)
+                    ?.replace("\\\"", "\"")
+                    ?.replace("\\n", "\n")
+                    ?.trim()
+                    .orEmpty()
+                return if (rescued.isNotEmpty() && !rescued.equals("null", ignoreCase = true)) rescued else ""
+            }
+            return ""
+        }
+
+        if (hasTechnicalMarkers) {
+            return ""
+        }
+
+        return clean
+    }
+
     fun decode(notes: String, sale: SaleEntity): DocumentNotesMetadata {
         val clean = notes.trim()
         val inferredKind = PosDocumentType.fromSale(sale).name
+        val safeManualNote = extractManualObservation(clean)
         if (!clean.startsWith("{")) {
-            return DocumentNotesMetadata(docKind = inferredKind, userNotes = clean)
+            return DocumentNotesMetadata(docKind = inferredKind, userNotes = safeManualNote)
         }
         return runCatching {
             val obj = org.json.JSONObject(clean)
@@ -348,10 +424,10 @@ object DocumentNotesHelper {
                 dispatchGuide = dispatch,
                 deductStockOnDispatch = obj.optBoolean("deduct_stock_on_dispatch", true),
                 sunatBilling = sunatBilling,
-                userNotes = obj.optString("user_notes")
+                userNotes = safeManualNote
             )
         }.getOrElse {
-            DocumentNotesMetadata(docKind = inferredKind, userNotes = clean)
+            DocumentNotesMetadata(docKind = inferredKind, userNotes = safeManualNote)
         }
     }
 }
@@ -374,8 +450,14 @@ enum class UserRole(val label: String) {
     CAJERO("Cajero");
 
     companion object {
-        fun fromCode(code: String): UserRole =
-            if (code.equals("ADMINISTRADOR", ignoreCase = true)) ADMINISTRADOR else CAJERO
+        fun fromCode(code: String): UserRole {
+            val clean = code.trim().uppercase(Locale.ROOT)
+            return if (clean == "ADMINISTRADOR" || clean == "ADMIN" || clean == "ADMINISTRATOR") {
+                ADMINISTRADOR
+            } else {
+                CAJERO
+            }
+        }
     }
 }
 
@@ -471,6 +553,9 @@ data class SaleWithItems(
 
     val notesMetadata: DocumentNotesMetadata
         get() = DocumentNotesHelper.decode(sale.notes, sale)
+
+    val manualObservation: String
+        get() = DocumentNotesHelper.extractManualObservation(sale.notes)
 
     val taxBreakdown: SunatTaxBreakdown
         get() = SunatTaxCalculator.breakdownFromSaleItems(items)

@@ -34,14 +34,23 @@ import com.example.dagus.data.model.UserRole
 import com.example.dagus.data.repository.DagusStorageService
 import com.example.dagus.data.repository.RoomDagusStorageService
 import com.example.dagus.data.service.ApisPeruBillingService
+import com.example.dagus.data.service.AppUpdateUiState
+import com.example.dagus.data.service.AppUpdaterService
 import com.example.dagus.data.service.CatalogExcelService
 import com.example.dagus.data.service.ExcelExportOutcome
 import com.example.dagus.data.service.ExcelImportSummary
 import com.example.dagus.data.service.ExternalIntegrationService
+import com.example.dagus.data.service.GitHubReleaseInfo
 import com.example.dagus.data.service.RealtimeConnectionState
 import com.example.dagus.data.service.ReceiptPrintService
+import com.example.dagus.data.service.SessionPersistenceStore
 import com.example.dagus.data.service.SupabaseConfigResolver
+import com.example.dagus.data.service.SupabaseGlobalSettingsService
 import com.example.dagus.data.service.SupabaseRealtimeClient
+import com.example.dagus.data.service.SupabaseYapeAlertService
+import com.example.dagus.data.service.YapeAlertBus
+import com.example.dagus.data.service.YapePaymentAlert
+import com.example.dagus.data.service.YapeSoundPlayer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -63,7 +72,8 @@ data class AuthSessionState(
     val isAuthenticating: Boolean = false,
     val loginError: String? = null,
     val isSyncingUsers: Boolean = false,
-    val syncStatusMessage: String? = null
+    val syncStatusMessage: String? = null,
+    val syncErrorDetail: String? = null
 ) {
     val isAuthenticated: Boolean
         get() = currentUser != null
@@ -130,10 +140,13 @@ data class PosCartUiState(
 
 class DagusViewModel(application: Application) : AndroidViewModel(application) {
     private val database = DagusDatabase.getInstance(application)
-    private val storage: DagusStorageService = RoomDagusStorageService(database.dagusDao())
+    private val storage: DagusStorageService = RoomDagusStorageService(
+        dao = database.dagusDao(),
+        logoCacheFile = ReceiptPrintService.localLogoFile(application)
+    )
     val integrations = ExternalIntegrationService()
 
-    private val sessionPrefs = application.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val initialPersistedSession = SessionPersistenceStore.load(application)
 
     val snapshot: StateFlow<PosDashboardSnapshot> = storage.observeSnapshot()
         .stateIn(
@@ -149,7 +162,12 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
             )
         )
 
-    private val _authState = MutableStateFlow(AuthSessionState())
+    private val _authState = MutableStateFlow(
+        AuthSessionState(
+            isInitializing = initialPersistedSession == null,
+            currentUser = initialPersistedSession?.toPosUserEntity()
+        )
+    )
     val authState: StateFlow<AuthSessionState> = _authState.asStateFlow()
 
     private val _cartState = MutableStateFlow(PosCartUiState())
@@ -170,36 +188,75 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
     private val _sendingSunatSaleIds = MutableStateFlow<Set<Long>>(emptySet())
     val sendingSunatSaleIds: StateFlow<Set<Long>> = _sendingSunatSaleIds.asStateFlow()
 
+    private val _activeYapeAlert = MutableStateFlow<YapePaymentAlert?>(null)
+    val activeYapeAlert: StateFlow<YapePaymentAlert?> = _activeYapeAlert.asStateFlow()
+
+    private val _recentYapeAlerts = MutableStateFlow<List<YapePaymentAlert>>(emptyList())
+    val recentYapeAlerts: StateFlow<List<YapePaymentAlert>> = _recentYapeAlerts.asStateFlow()
+
+    private val appUpdater = AppUpdaterService()
+    private val _appUpdateState = MutableStateFlow(
+        AppUpdateUiState(
+            installedDateLabel = appUpdater.formatTimestamp(appUpdater.getInstalledBuildTimestampMillis(application))
+        )
+    )
+    val appUpdateState: StateFlow<AppUpdateUiState> = _appUpdateState.asStateFlow()
+
+    private val yapeAlertService = SupabaseYapeAlertService()
+    private val yapeSeenLock = Any()
+    private val seenYapeIds = LinkedHashSet<String>()
+    private val seenYapeFingerprints = LinkedHashSet<String>()
+    private val yapeSessionStartMs = System.currentTimeMillis()
+
     private var autoLookupJob: Job? = null
     private var realtimePullJob: Job? = null
+    private var yapeBannerDismissJob: Job? = null
+    private var yapePollingJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
-    private val realtimeClient = SupabaseRealtimeClient(viewModelScope) { _ ->
-        scheduleRealtimePull()
-    }
+    private val realtimeClient = SupabaseRealtimeClient(
+        scope = viewModelScope,
+        onRemoteTableChanged = { _ -> scheduleRealtimePull() },
+        onYapeAlertReceived = { alert -> handleIncomingYapeAlert(alert) }
+    )
 
     init {
         observeRealtimeAndPendingQueue()
+        observeYapeAlerts()
         registerNetworkMonitor(application)
 
         viewModelScope.launch {
             try {
-                val (restoredUser, syncMsg, loadedSettings) = withContext(Dispatchers.IO) {
+                val (restoredUser, syncRes, loadedSettings) = withContext(Dispatchers.IO) {
                     storage.initializeIfNeeded()
                     val currentSettings = database.dagusDao().getSettings() ?: StoreSettingsEntity()
-                    val syncRes = runCatching { storage.syncUsersWithSupabase() }.getOrNull()
-                    val rememberMe = sessionPrefs.getBoolean(KEY_REMEMBER_ME, false)
-                    val savedUserId = sessionPrefs.getLong(KEY_USER_ID, -1L)
-                    val restored = if (rememberMe && savedUserId > 0L) {
-                        storage.getUserById(savedUserId)?.takeIf { it.isActive }
+                    val savedSession = initialPersistedSession ?: SessionPersistenceStore.load(application)
+                    val pullRes = if (savedSession == null) {
+                        runCatching { storage.pullUsersFromCloudForLogin() }.getOrNull()
+                    } else {
+                        null
+                    }
+                    val restored = if (savedSession != null) {
+                        val allLocalUsers = runCatching { database.dagusDao().getAllUsers() }.getOrDefault(emptyList())
+                        val matchedLocal = storage.getUserById(savedSession.userId)
+                            ?: allLocalUsers.firstOrNull {
+                                savedSession.userUuid.isNotBlank() && it.uuid.equals(savedSession.userUuid, ignoreCase = true)
+                            }
+                            ?: allLocalUsers.firstOrNull {
+                                savedSession.username.isNotBlank() && it.username.equals(savedSession.username, ignoreCase = true)
+                            }
+                        if (matchedLocal != null) {
+                            SessionPersistenceStore.save(application, matchedLocal)
+                            matchedLocal
+                        } else {
+                            // Keep persisted session intact even if local DB IDs changed or offline
+                            savedSession.toPosUserEntity()
+                        }
                     } else null
 
-                    if (rememberMe && restored == null) {
-                        clearSavedSession()
-                    }
                     Triple(
                         restored,
-                        if (syncRes?.synced == true) syncRes.message else null,
+                        pullRes,
                         currentSettings
                     )
                 }
@@ -207,8 +264,11 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
                 _authState.update {
                     it.copy(
                         isInitializing = false,
-                        currentUser = restoredUser,
-                        syncStatusMessage = syncMsg
+                        currentUser = restoredUser ?: it.currentUser,
+                        syncStatusMessage = syncRes?.message?.takeIf { msg ->
+                            !msg.contains("Modo prueba local", ignoreCase = true)
+                        } ?: it.syncStatusMessage,
+                        syncErrorDetail = syncRes?.errorDetail?.takeIf { !syncRes.synced }
                     )
                 }
 
@@ -218,13 +278,15 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
                     realtimeClient.connect(loadedSettings)
                     syncCloudNow(silent = true)
                 }
-            } catch (t: Throwable) {
-                clearSavedSession()
+            } catch (_: Throwable) {
+                val fallbackUser = initialPersistedSession?.toPosUserEntity()
                 _authState.update {
                     it.copy(
                         isInitializing = false,
-                        currentUser = null,
-                        loginError = "No se pudo restaurar la sesión anterior. Inicia sesión nuevamente."
+                        currentUser = fallbackUser ?: it.currentUser,
+                        loginError = if (fallbackUser == null) {
+                            "No se pudo restaurar la sesión anterior. Inicia sesión nuevamente."
+                        } else null
                     )
                 }
             }
@@ -278,10 +340,77 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun observeYapeAlerts() {
+        viewModelScope.launch {
+            YapeAlertBus.events.collect { alert ->
+                handleIncomingYapeAlert(alert)
+            }
+        }
+        if (!SupabaseConfigResolver.disableNetworkForTests) {
+            yapePollingJob?.cancel()
+            yapePollingJob = viewModelScope.launch(Dispatchers.IO) {
+                while (true) {
+                    delay(12_000L)
+                    if (!_cloudSyncState.value.isOnline) continue
+                    val currentSettings = snapshot.value.settings
+                    if (SupabaseConfigResolver.resolve(currentSettings) == null) continue
+                    val fetched = yapeAlertService.fetchRecentYapeAlerts(currentSettings, limit = 5).getOrNull()
+                        ?: continue
+                    fetched
+                        .filter { it.timestampMillis >= yapeSessionStartMs - 5_000L }
+                        .sortedBy { it.timestampMillis }
+                        .forEach { alert -> handleIncomingYapeAlert(alert) }
+                }
+            }
+        }
+    }
+
+    internal fun handleIncomingYapeAlert(alert: YapePaymentAlert) {
+        val fingerprint = alert.semanticFingerprint()
+        val isDuplicate = synchronized(yapeSeenLock) {
+            val hasRemoteId = alert.id.isNotBlank() && !alert.id.startsWith("local-") && !alert.id.startsWith("remote-")
+            if ((hasRemoteId && alert.id in seenYapeIds) || fingerprint in seenYapeFingerprints) {
+                true
+            } else {
+                if (hasRemoteId) seenYapeIds.add(alert.id)
+                seenYapeFingerprints.add(fingerprint)
+                if (seenYapeIds.size > 100) {
+                    seenYapeIds.iterator().let { if (it.hasNext()) { it.next(); it.remove() } }
+                }
+                if (seenYapeFingerprints.size > 100) {
+                    seenYapeFingerprints.iterator().let { if (it.hasNext()) { it.next(); it.remove() } }
+                }
+                false
+            }
+        }
+        if (isDuplicate) return
+
+        _activeYapeAlert.value = alert
+        _recentYapeAlerts.update { existing ->
+            (listOf(alert) + existing).distinctBy { it.semanticFingerprint() }.take(10)
+        }
+        YapeSoundPlayer.playCashChime(getApplication())
+
+        yapeBannerDismissJob?.cancel()
+        yapeBannerDismissJob = viewModelScope.launch {
+            delay(9_000L)
+            if (_activeYapeAlert.value?.semanticFingerprint() == fingerprint) {
+                _activeYapeAlert.value = null
+            }
+        }
+    }
+
+    fun dismissYapeAlert() {
+        yapeBannerDismissJob?.cancel()
+        _activeYapeAlert.value = null
+    }
+
     override fun onCleared() {
         super.onCleared()
         autoLookupJob?.cancel()
         realtimePullJob?.cancel()
+        yapeBannerDismissJob?.cancel()
+        yapePollingJob?.cancel()
         realtimeClient.disconnect()
         networkCallback?.let { cb ->
             runCatching {
@@ -352,18 +481,114 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun savePersistedSession(userId: Long, rememberMe: Boolean) {
-        sessionPrefs.edit()
-            .putBoolean(KEY_REMEMBER_ME, rememberMe)
-            .putLong(KEY_USER_ID, if (rememberMe) userId else -1L)
-            .apply()
+    private fun savePersistedSession(user: PosUserEntity) {
+        SessionPersistenceStore.save(getApplication(), user)
     }
 
     private fun clearSavedSession() {
-        sessionPrefs.edit()
-            .remove(KEY_REMEMBER_ME)
-            .remove(KEY_USER_ID)
-            .apply()
+        SessionPersistenceStore.clear(getApplication())
+    }
+
+    // --- In-App GitHub Releases Updater ---
+
+    fun checkForAppUpdates() {
+        if (_appUpdateState.value.isChecking || _appUpdateState.value.isDownloading) return
+        viewModelScope.launch {
+            val installedDate = appUpdater.formatTimestamp(
+                appUpdater.getInstalledBuildTimestampMillis(getApplication())
+            )
+            _appUpdateState.update {
+                it.copy(
+                    isChecking = true,
+                    installedDateLabel = installedDate,
+                    statusMessage = "Consultando última compilación en GitHub Releases...",
+                    errorDetail = null
+                )
+            }
+            val result = appUpdater.checkForUpdate(getApplication())
+            result.onSuccess { (release, isNewer) ->
+                _appUpdateState.update {
+                    it.copy(
+                        isChecking = false,
+                        availableRelease = release,
+                        isUpdateAvailable = isNewer,
+                        statusMessage = if (isNewer) {
+                            "Nueva actualización disponible (${release.formattedBuildDate()})"
+                        } else {
+                            "Tu app ya está actualizada (último build: ${release.formattedBuildDate()})"
+                        },
+                        errorDetail = null
+                    )
+                }
+            }.onFailure { err ->
+                _appUpdateState.update {
+                    it.copy(
+                        isChecking = false,
+                        statusMessage = "No se pudo verificar actualizaciones.",
+                        errorDetail = err.localizedMessage ?: "Error de conexión con GitHub"
+                    )
+                }
+            }
+        }
+    }
+
+    fun downloadAndInstallAppUpdate(release: GitHubReleaseInfo) {
+        if (_appUpdateState.value.isDownloading) return
+        viewModelScope.launch {
+            _appUpdateState.update {
+                it.copy(
+                    isDownloading = true,
+                    downloadProgress = 0f,
+                    statusMessage = "Descargando ${release.assetName}...",
+                    errorDetail = null
+                )
+            }
+            val downloadResult = appUpdater.downloadApkToCache(
+                context = getApplication(),
+                release = release,
+                onProgress = { pct ->
+                    _appUpdateState.update { it.copy(downloadProgress = pct) }
+                }
+            )
+            downloadResult.onSuccess { apkFile ->
+                val launchResult = appUpdater.launchNativeApkInstaller(getApplication(), apkFile)
+                launchResult.onSuccess { openedInstaller ->
+                    _appUpdateState.update {
+                        it.copy(
+                            isDownloading = false,
+                            downloadProgress = 1f,
+                            statusMessage = if (openedInstaller) {
+                                "Instalador nativo abierto. Confirma la actualización de DAGUS POS."
+                            } else {
+                                "Habilita 'Permitir desde esta fuente' en Android y vuelve a pulsar Instalar."
+                            },
+                            errorDetail = null
+                        )
+                    }
+                    showToast(
+                        if (openedInstaller) "Abriendo instalador de actualización..."
+                        else "Activa el permiso para instalar aplicaciones de esta fuente."
+                    )
+                }.onFailure { err ->
+                    _appUpdateState.update {
+                        it.copy(
+                            isDownloading = false,
+                            statusMessage = "APK descargado, pero no se pudo abrir el instalador.",
+                            errorDetail = err.localizedMessage ?: "Error al lanzar instalador"
+                        )
+                    }
+                }
+            }.onFailure { err ->
+                _appUpdateState.update {
+                    it.copy(
+                        isDownloading = false,
+                        downloadProgress = 0f,
+                        statusMessage = "Falló la descarga del APK.",
+                        errorDetail = err.localizedMessage ?: "Error de descarga"
+                    )
+                }
+            }
+        }
     }
 
     // --- Authentication & User Management ---
@@ -372,23 +597,74 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
         _authState.update { it.copy(loginError = null) }
     }
 
+    fun syncUsersBeforeLogin(silent: Boolean = false) {
+        if (_authState.value.isSyncingUsers) return
+        if (silent && SupabaseConfigResolver.disableNetworkForTests) return
+        viewModelScope.launch {
+            _authState.update {
+                it.copy(
+                    isSyncingUsers = true,
+                    syncErrorDetail = if (silent) it.syncErrorDetail else null
+                )
+            }
+            val result = withContext(Dispatchers.IO) {
+                storage.initializeIfNeeded()
+                runCatching { storage.pullUsersFromCloudForLogin() }.getOrElse { ex ->
+                    com.example.dagus.data.service.SupabaseSyncResult(
+                        synced = false,
+                        message = "No se pudo sincronizar usuarios desde la nube.",
+                        errorDetail = "${ex.javaClass.simpleName}: ${ex.localizedMessage ?: "error de red"}"
+                    )
+                }
+            }
+            _authState.update {
+                it.copy(
+                    isSyncingUsers = false,
+                    syncStatusMessage = result.message,
+                    syncErrorDetail = if (result.synced) null else result.errorDetail,
+                    loginError = if (!silent && result.synced) null else it.loginError
+                )
+            }
+            if (!silent) {
+                showToast(result.message)
+            }
+        }
+    }
+
     fun login(username: String, password: String, rememberMe: Boolean) {
         if (_authState.value.isAuthenticating) return
+        val cleanUsername = username.trim()
         viewModelScope.launch {
             _authState.update { it.copy(isAuthenticating = true, loginError = null) }
             try {
-                val result = withContext(Dispatchers.IO) {
+                val (result, cloudPull) = withContext(Dispatchers.IO) {
                     storage.initializeIfNeeded()
-                    runCatching { storage.syncUsersWithSupabase() }
-                    storage.authenticateUser(username, password)
+                    val localAttempt = storage.authenticateUser(cleanUsername, password)
+                    if (localAttempt.isSuccess) {
+                        localAttempt to null
+                    } else {
+                        // Before rejecting login, pull latest users/passwords from DAGUS_GLOBAL_SETTINGS
+                        val pullRes = runCatching { storage.pullUsersFromCloudForLogin() }.getOrElse { ex ->
+                            com.example.dagus.data.service.SupabaseSyncResult(
+                                synced = false,
+                                message = "No se pudo consultar la nube.",
+                                errorDetail = "${ex.javaClass.simpleName}: ${ex.localizedMessage ?: "sin conexión"}"
+                            )
+                        }
+                        val retryAttempt = storage.authenticateUser(cleanUsername, password)
+                        retryAttempt to pullRes
+                    }
                 }
                 result.onSuccess { user ->
-                    savePersistedSession(user.id, rememberMe)
+                    // Persist authenticated session (user_id, username, name, role) until explicit "Cerrar Sesión"
+                    savePersistedSession(user)
                     _authState.update {
                         it.copy(
                             isAuthenticating = false,
                             currentUser = user,
-                            loginError = null
+                            loginError = null,
+                            syncStatusMessage = cloudPull?.message ?: it.syncStatusMessage,
+                            syncErrorDetail = null
                         )
                     }
                     showToast("Bienvenido, ${user.displayName}")
@@ -399,7 +675,9 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
                     _authState.update {
                         it.copy(
                             isAuthenticating = false,
-                            loginError = err.message ?: "Credenciales inválidas"
+                            loginError = err.message ?: "Credenciales inválidas",
+                            syncStatusMessage = cloudPull?.message ?: it.syncStatusMessage,
+                            syncErrorDetail = if (cloudPull != null && !cloudPull.synced) cloudPull.errorDetail else it.syncErrorDetail
                         )
                     }
                 }
@@ -433,24 +711,29 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _authState.update { it.copy(isSyncingUsers = true) }
             val result = storage.syncUsersWithSupabase()
-            // Re-validate current active user in case deactivated remotely
-            val currentId = _authState.value.currentUser?.id
-            val refreshedUser = currentId?.let { storage.getUserById(it) }
-            if (currentId != null && (refreshedUser == null || !refreshedUser.isActive)) {
-                clearSavedSession()
+            val currentUser = _authState.value.currentUser
+            val allUsers = withContext(Dispatchers.IO) {
+                runCatching { database.dagusDao().getAllUsers() }.getOrDefault(emptyList())
+            }
+            val refreshedUser = currentUser?.let { active ->
+                storage.getUserById(active.id)
+                    ?: allUsers.firstOrNull { active.uuid.isNotBlank() && it.uuid.equals(active.uuid, ignoreCase = true) }
+                    ?: allUsers.firstOrNull { it.username.equals(active.username, ignoreCase = true) }
+            }
+            if (refreshedUser != null && refreshedUser.isActive) {
+                savePersistedSession(refreshedUser)
                 _authState.update {
                     it.copy(
                         isSyncingUsers = false,
-                        currentUser = null,
-                        syncStatusMessage = result.message,
-                        loginError = "Tu usuario fue desactivado o eliminado remotamente."
+                        currentUser = refreshedUser,
+                        syncStatusMessage = result.message
                     )
                 }
+                showToast(result.message)
             } else {
                 _authState.update {
                     it.copy(
                         isSyncingUsers = false,
-                        currentUser = refreshedUser ?: it.currentUser,
                         syncStatusMessage = result.message
                     )
                 }
@@ -863,7 +1146,7 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
                 docType = resolvedType,
                 docNumber = clean,
                 customerName = customer.fullName,
-                customerAddress = customer.address,
+                customerAddress = sanitizeCustomerAddress(customer.address),
                 customerWhatsapp = customer.whatsapp,
                 sunatEstado = customer.sunatEstado,
                 sunatCondicion = customer.sunatCondicion,
@@ -908,6 +1191,19 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun sanitizeCustomerAddress(raw: String): String {
+        val trimmed = raw.trim()
+        return if (
+            trimmed.isEmpty() ||
+            trimmed.equals("null", ignoreCase = true) ||
+            trimmed.all { it == '-' }
+        ) {
+            ""
+        } else {
+            trimmed
+        }
+    }
+
     fun lookupCustomerForDirectory(
         docNumber: String,
         forceRefresh: Boolean = false,
@@ -929,21 +1225,46 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
-                if (!forceRefresh) {
-                    val cachedPair = runCatching { storage.getCachedCustomer(clean) }.getOrNull()
-                    if (cachedPair != null) {
-                        val (cached, sourceLabel) = cachedPair
-                        return@withContext CustomerLookupResult(
-                            success = true,
-                            name = cached.fullName,
-                            address = cached.address,
-                            sunatEstado = cached.sunatEstado,
-                            sunatCondicion = cached.sunatCondicion,
-                            whatsapp = cached.whatsapp,
-                            fromCache = true,
-                            sourceLabel = sourceLabel
+                val cachedPair = runCatching { storage.getCachedCustomer(clean) }.getOrNull()
+                if (!forceRefresh && cachedPair != null) {
+                    val (cached, sourceLabel) = cachedPair
+                    val cleanCachedAddress = sanitizeCustomerAddress(cached.address)
+                    if (resolvedType == CustomerDocType.RUC && cleanCachedAddress.isEmpty()) {
+                        // Si el RUC está en caché sin dirección fiscal, intenta completarla desde APIsPeru
+                        val liveResult = integrations.lookupCustomerLive(
+                            docType = resolvedType,
+                            docNumber = clean,
+                            settings = snapshot.value.settings
                         )
+                        if (liveResult.success) {
+                            if (liveResult.address.isNotBlank()) {
+                                runCatching {
+                                    storage.saveCachedCustomer(
+                                        docType = resolvedType,
+                                        docNumber = clean,
+                                        fullName = liveResult.name,
+                                        address = liveResult.address,
+                                        sunatEstado = liveResult.sunatEstado,
+                                        sunatCondicion = liveResult.sunatCondicion,
+                                        whatsapp = cached.whatsapp
+                                    )
+                                }
+                            }
+                            return@withContext liveResult.copy(
+                                whatsapp = liveResult.whatsapp.ifBlank { cached.whatsapp }
+                            )
+                        }
                     }
+                    return@withContext CustomerLookupResult(
+                        success = true,
+                        name = cached.fullName,
+                        address = cleanCachedAddress,
+                        sunatEstado = cached.sunatEstado,
+                        sunatCondicion = cached.sunatCondicion,
+                        whatsapp = cached.whatsapp,
+                        fromCache = true,
+                        sourceLabel = sourceLabel
+                    )
                 }
                 integrations.lookupCustomerLive(
                     docType = resolvedType,
@@ -1077,21 +1398,45 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             val result = withContext(Dispatchers.IO) {
-                if (!forceRefresh) {
-                    val cachedPair = runCatching { storage.getCachedCustomer(clean) }.getOrNull()
-                    if (cachedPair != null) {
-                        val (cached, sourceLabel) = cachedPair
-                        return@withContext CustomerLookupResult(
-                            success = true,
-                            name = cached.fullName,
-                            address = cached.address,
-                            sunatEstado = cached.sunatEstado,
-                            sunatCondicion = cached.sunatCondicion,
-                            whatsapp = cached.whatsapp,
-                            fromCache = true,
-                            sourceLabel = sourceLabel
+                val cachedPair = runCatching { storage.getCachedCustomer(clean) }.getOrNull()
+                if (!forceRefresh && cachedPair != null) {
+                    val (cached, sourceLabel) = cachedPair
+                    val cleanCachedAddress = sanitizeCustomerAddress(cached.address)
+                    if (resolvedType == CustomerDocType.RUC && cleanCachedAddress.isEmpty()) {
+                        // Si el RUC estaba guardado sin dirección fiscal, intenta completarla en vivo con APIsPeru
+                        val liveResult = integrations.lookupCustomerLive(
+                            docType = resolvedType,
+                            docNumber = clean,
+                            settings = snapshot.value.settings
                         )
+                        if (liveResult.success) {
+                            val resolvedWhatsapp = cached.whatsapp.ifBlank { state.customerWhatsapp }
+                            if (liveResult.address.isNotBlank()) {
+                                runCatching {
+                                    storage.saveCachedCustomer(
+                                        docType = resolvedType,
+                                        docNumber = clean,
+                                        fullName = liveResult.name,
+                                        address = liveResult.address,
+                                        sunatEstado = liveResult.sunatEstado,
+                                        sunatCondicion = liveResult.sunatCondicion,
+                                        whatsapp = resolvedWhatsapp
+                                    )
+                                }
+                            }
+                            return@withContext liveResult.copy(whatsapp = resolvedWhatsapp)
+                        }
                     }
+                    return@withContext CustomerLookupResult(
+                        success = true,
+                        name = cached.fullName,
+                        address = cleanCachedAddress,
+                        sunatEstado = cached.sunatEstado,
+                        sunatCondicion = cached.sunatCondicion,
+                        whatsapp = cached.whatsapp,
+                        fromCache = true,
+                        sourceLabel = sourceLabel
+                    )
                 }
 
                 val liveResult = integrations.lookupCustomerLive(
@@ -1100,15 +1445,18 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
                     settings = snapshot.value.settings
                 )
                 if (liveResult.success) {
+                    val existingAddress = cachedPair?.first?.address?.let { sanitizeCustomerAddress(it) }.orEmpty()
+                    val addressToPersist = liveResult.address.ifBlank { existingAddress }
+                    val whatsappToPersist = state.customerWhatsapp.ifBlank { cachedPair?.first?.whatsapp.orEmpty() }
                     runCatching {
                         storage.saveCachedCustomer(
                             docType = resolvedType,
                             docNumber = clean,
                             fullName = liveResult.name,
-                            address = liveResult.address,
+                            address = addressToPersist,
                             sunatEstado = liveResult.sunatEstado,
                             sunatCondicion = liveResult.sunatCondicion,
-                            whatsapp = state.customerWhatsapp
+                            whatsapp = whatsappToPersist
                         )
                     }
                 }
@@ -1117,11 +1465,28 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
 
             _cartState.update { current ->
                 if (result.success) {
+                    val resolvedAddress = when (resolvedType) {
+                        CustomerDocType.RUC -> {
+                            when {
+                                result.address.isNotBlank() -> result.address
+                                forceRefresh -> sanitizeCustomerAddress(current.customerAddress)
+                                else -> ""
+                            }
+                        }
+                        CustomerDocType.DNI -> {
+                            when {
+                                result.fromCache && result.address.isNotBlank() -> sanitizeCustomerAddress(result.address)
+                                forceRefresh -> sanitizeCustomerAddress(current.customerAddress)
+                                else -> ""
+                            }
+                        }
+                        CustomerDocType.SIN_DOCUMENTO -> ""
+                    }
                     current.copy(
                         isLookingUpCustomer = false,
                         docType = resolvedType,
                         customerName = result.name,
-                        customerAddress = result.address,
+                        customerAddress = resolvedAddress,
                         sunatEstado = result.sunatEstado,
                         sunatCondicion = result.sunatCondicion,
                         customerWhatsapp = current.customerWhatsapp.ifBlank { result.whatsapp },
@@ -1509,7 +1874,7 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // --- Store Logo (320px PNG + Supabase Storage productos-imagenes/logo-comercio.png) ---
+    // --- Store Logo (<=260px Base64 synced via movimientos_caja DAGUS_GLOBAL_SETTINGS) ---
 
     fun updateStoreLogoFromUri(uri: Uri) {
         if (!requireAdmin("cambiar el logo del comercio")) return
@@ -1520,25 +1885,15 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
                         ?: throw IllegalStateException("No se pudo abrir la imagen seleccionada.")
                     val original = stream.use { BitmapFactory.decodeStream(it) }
                         ?: throw IllegalArgumentException("Formato de imagen no válido.")
-                    val maxDim = maxOf(original.width, original.height)
-                    val scaled = if (maxDim > 320) {
-                        val scale = 320f / maxDim.toFloat()
-                        Bitmap.createScaledBitmap(
-                            original,
-                            (original.width * scale).toInt().coerceAtLeast(1),
-                            (original.height * scale).toInt().coerceAtLeast(1),
-                            true
-                        )
-                    } else {
-                        original
+                    val (compressedBytes, base64DataUri) = try {
+                        SupabaseGlobalSettingsService.compressLogoBitmapToBase64(original)
+                    } finally {
+                        original.recycle()
                     }
                     val outFile = ReceiptPrintService.localLogoFile(getApplication())
-                    FileOutputStream(outFile).use { fos ->
-                        scaled.compress(Bitmap.CompressFormat.PNG, 95, fos)
-                    }
-                    if (scaled !== original) scaled.recycle()
-                    original.recycle()
-                    storage.saveAndUploadStoreLogo(outFile.absolutePath).getOrThrow()
+                    outFile.parentFile?.mkdirs()
+                    outFile.writeBytes(compressedBytes)
+                    storage.saveAndUploadStoreLogo(outFile.absolutePath, base64DataUri).getOrThrow()
                 }
             }
             savedMsg.onSuccess { msg -> showToast(msg) }
@@ -1561,18 +1916,34 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun cacheRemoteLogoIfNeeded(settings: StoreSettingsEntity) {
-        val url = settings.logoUri.trim()
-        if (!url.startsWith("https://", ignoreCase = true)) return
+        val raw = settings.logoUri.trim()
+        if (raw.isEmpty()) return
         val localFile = ReceiptPrintService.localLogoFile(getApplication())
-        if (localFile.exists() && localFile.length() > 0L) return
+        localFile.parentFile?.mkdirs()
+
+        if (raw.startsWith("data:image", ignoreCase = true)) {
+            val bytes = SupabaseGlobalSettingsService.decodeLogoBase64ToBytes(raw) ?: return
+            runCatching {
+                val unchanged = localFile.exists() && localFile.readBytes().contentEquals(bytes)
+                if (!unchanged) {
+                    localFile.writeBytes(bytes)
+                }
+            }
+            return
+        }
+
+        if (!raw.startsWith("https://", ignoreCase = true)) return
         runCatching {
             val client = okhttp3.OkHttpClient()
-            val req = okhttp3.Request.Builder().url(url).get().build()
+            val req = okhttp3.Request.Builder().url(raw).get().build()
             client.newCall(req).execute().use { resp ->
                 if (resp.isSuccessful) {
                     val bytes = resp.body?.bytes()
                     if (bytes != null && bytes.isNotEmpty()) {
-                        localFile.writeBytes(bytes)
+                        val unchanged = localFile.exists() && localFile.readBytes().contentEquals(bytes)
+                        if (!unchanged) {
+                            localFile.writeBytes(bytes)
+                        }
                     }
                 }
             }
@@ -1610,8 +1981,6 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     companion object {
-        private const val PREFS_NAME = "dagus_pos_session"
-        private const val KEY_REMEMBER_ME = "remember_me"
-        private const val KEY_USER_ID = "logged_user_id"
+        private const val PREFS_NAME = SessionPersistenceStore.PREFS_NAME
     }
 }

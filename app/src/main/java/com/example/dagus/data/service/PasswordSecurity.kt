@@ -31,18 +31,53 @@ object PasswordSecurity {
     }
 
     fun verifyPassword(plainPassword: String, storedHash: String): Boolean {
-        val parts = storedHash.split("$")
-        if (parts.size != 4 || parts[0] != PREFIX) return false
-        val iterations = parts[1].toIntOrNull() ?: return false
-        if (iterations < 1_000 || iterations > 500_000) return false
-        return try {
-            val salt = Base64.decode(parts[2], Base64.NO_WRAP)
-            val expected = Base64.decode(parts[3], Base64.NO_WRAP)
-            val actual = deriveKey(plainPassword, salt, iterations, expected.size)
-            MessageDigest.isEqual(expected, actual)
-        } catch (_: Exception) {
-            false
+        val cleanStored = storedHash.trim()
+        if (cleanStored.isEmpty()) return false
+
+        // 1. Primary format: pbkdf2_sha256$iterations$saltB64$hashB64
+        val parts = cleanStored.split("$")
+        if (parts.size == 4 && parts[0] == PREFIX) {
+            val iterations = parts[1].toIntOrNull() ?: return false
+            if (iterations < 1_000 || iterations > 500_000) return false
+            return try {
+                val salt = Base64.decode(parts[2], Base64.NO_WRAP)
+                val expected = Base64.decode(parts[3], Base64.NO_WRAP)
+                val actual = deriveKey(plainPassword, salt, iterations, expected.size)
+                MessageDigest.isEqual(expected, actual)
+            } catch (_: Exception) {
+                false
+            }
         }
+
+        // 2. Web compatibility: sha256$<64-char hex> or raw 64-char hex SHA-256
+        val hexCandidate = when {
+            cleanStored.startsWith("sha256$", ignoreCase = true) -> cleanStored.substring(7).trim()
+            cleanStored.length == 64 && cleanStored.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' } -> cleanStored
+            else -> null
+        }
+        if (hexCandidate != null && hexCandidate.length == 64) {
+            return try {
+                val expected = hexToBytes(hexCandidate)
+                val actual = MessageDigest.getInstance("SHA-256")
+                    .digest(plainPassword.toByteArray(Charsets.UTF_8))
+                MessageDigest.isEqual(expected, actual)
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        return false
+    }
+
+    private fun hexToBytes(hex: String): ByteArray {
+        val len = hex.length
+        val out = ByteArray(len / 2)
+        var i = 0
+        while (i < len) {
+            out[i / 2] = ((Character.digit(hex[i], 16) shl 4) + Character.digit(hex[i + 1], 16)).toByte()
+            i += 2
+        }
+        return out
     }
 
     internal fun deriveKey(

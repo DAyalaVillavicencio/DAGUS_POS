@@ -70,6 +70,7 @@ import java.io.File
 
 val LocalTabletSettingsAction = staticCompositionLocalOf<(() -> Unit)?> { null }
 val LocalIsSettingsTabActive = staticCompositionLocalOf { false }
+val LocalIsTabletLayout = staticCompositionLocalOf { false }
 
 @Composable
 fun DagusGradientHeader(
@@ -83,12 +84,13 @@ fun DagusGradientHeader(
 ) {
     val tabletSettingsAction = LocalTabletSettingsAction.current
     val isSettingsActive = LocalIsSettingsTabActive.current
+    val isTabletLayout = LocalIsTabletLayout.current
     Column(
         modifier = modifier
             .fillMaxWidth()
             .background(DagusHeaderGradient)
             .statusBarsPadding()
-            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .padding(horizontal = if (isTabletLayout) 16.dp else 12.dp, vertical = 10.dp)
     ) {
         if (currentUser != null && onLogout != null) {
             val role = UserRole.fromCode(currentUser.role)
@@ -182,9 +184,10 @@ fun DagusGradientHeader(
                             )
                             Spacer(Modifier.width(4.dp))
                             Text(
-                                text = "Cerrar Sesión",
+                                text = if (isTabletLayout) "Cerrar Sesión" else "Salir",
                                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                color = Color.White
+                                color = Color.White,
+                                maxLines = 1
                             )
                         }
                     }
