@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.daguspos.qrxmzk"
     minSdk = 24
     targetSdk = 36
-    versionCode = 5
-    versionName = "1.4"
+    versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 10
+    versionName = "1.${System.getenv("GITHUB_RUN_NUMBER") ?: "10"}"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
