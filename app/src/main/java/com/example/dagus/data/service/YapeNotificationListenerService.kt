@@ -23,6 +23,11 @@ class YapeNotificationListenerService : NotificationListenerService() {
     private val recentLock = Any()
     private val recentFingerprints = LinkedHashMap<String, Long>()
 
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        YapeVoiceAnnouncer.warmUp(applicationContext)
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null) return
         // Strict package filter: ignore every app except official Yape
@@ -45,8 +50,9 @@ class YapeNotificationListenerService : NotificationListenerService() {
 
         if (isDuplicateRecent(alert)) return
 
-        // 1. Trigger immediate local UI/sound alert on this device
+        // 1. Trigger immediate local UI/sound alert and Spanish voice readout (works even with screen locked)
         YapeAlertBus.emit(alert)
+        YapeVoiceAnnouncer.speakIfEnabled(applicationContext, alert)
 
         // 2. Push immediately to Supabase `public.movimientos_caja` (type = "YAPE_ALERT") using shared sender + diagnostics
         serviceScope.launch {

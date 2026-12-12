@@ -77,6 +77,7 @@ data class YapeLastSendStatus(
 object YapeDetectorPreferences {
     private const val PREFS_NAME = "dagus_yape_detector_prefs"
     private const val KEY_ENABLED = "yape_detector_enabled"
+    private const val KEY_VOICE_READOUT_ENABLED = "yape_voice_readout_enabled"
     private const val KEY_SUPABASE_URL = "mirrored_supabase_url"
     private const val KEY_SUPABASE_ANON_KEY = "mirrored_supabase_anon_key"
     private const val KEY_LAST_SEND_OK = "last_send_ok"
@@ -106,6 +107,16 @@ object YapeDetectorPreferences {
 
     fun isActive(context: Context): Boolean =
         isNotificationAccessGranted(context) && isUserEnabled(context)
+
+    fun isVoiceReadoutEnabled(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_VOICE_READOUT_ENABLED, true)
+    }
+
+    fun setVoiceReadoutEnabled(context: Context, enabled: Boolean) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(KEY_VOICE_READOUT_ENABLED, enabled).apply()
+    }
 
     fun saveSupabaseCredentials(context: Context, url: String, anonKey: String) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

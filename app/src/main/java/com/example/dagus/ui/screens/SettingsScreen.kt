@@ -100,6 +100,7 @@ import com.example.dagus.data.service.SupabaseGlobalSettingsService
 import com.example.dagus.data.service.YapeDetectorPreferences
 import com.example.dagus.data.service.YapeLastSendStatus
 import com.example.dagus.data.service.YapePaymentAlert
+import com.example.dagus.data.service.YapeVoiceAnnouncer
 import com.example.dagus.ui.components.DagusGradientHeader
 import com.example.dagus.ui.viewmodel.AuthSessionState
 import com.example.dagus.ui.viewmodel.CloudSyncUiState
@@ -153,12 +154,16 @@ fun SettingsScreen(
     var yapeUserEnabled by remember {
         mutableStateOf(YapeDetectorPreferences.isUserEnabled(context))
     }
+    var yapeVoiceEnabled by remember {
+        mutableStateOf(YapeDetectorPreferences.isVoiceReadoutEnabled(context))
+    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 yapePermissionGranted = YapeDetectorPreferences.isNotificationAccessGranted(context)
                 yapeUserEnabled = YapeDetectorPreferences.isUserEnabled(context)
+                yapeVoiceEnabled = YapeDetectorPreferences.isVoiceReadoutEnabled(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -729,6 +734,37 @@ fun SettingsScreen(
                                 }
                             },
                             modifier = Modifier.testTag("yape_detector_switch")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                text = "Leer Yapes en voz alta",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = DagusNavy,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "Pronuncia en español el remitente y monto recibido en soles, incluso con la pantalla bloqueada.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = yapeVoiceEnabled,
+                            onCheckedChange = { enable ->
+                                YapeDetectorPreferences.setVoiceReadoutEnabled(context, enable)
+                                yapeVoiceEnabled = enable
+                                if (enable) {
+                                    YapeVoiceAnnouncer.warmUp(context)
+                                }
+                            },
+                            modifier = Modifier.testTag("yape_voice_readout_switch")
                         )
                     }
 

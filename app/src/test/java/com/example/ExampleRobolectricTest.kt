@@ -1941,6 +1941,46 @@ class ExampleRobolectricTest {
         assertTrue(statusAfterSend!!.isSuccess)
         assertEquals("Último envío: OK (S/ 0.10)", statusAfterSend.summary)
     }
+
+    @Test
+    fun `YapeVoiceAnnouncer formats amounts in Peruvian Spanish soles and voice preference defaults to enabled`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+
+        // Natural Spanish soles formatting
+        assertEquals("15 soles con 50 céntimos", com.example.dagus.data.service.YapeVoiceAnnouncer.formatAmountInSpanishSoles(15.50))
+        assertEquals("20 soles", com.example.dagus.data.service.YapeVoiceAnnouncer.formatAmountInSpanishSoles(20.00))
+        assertEquals("1 sol", com.example.dagus.data.service.YapeVoiceAnnouncer.formatAmountInSpanishSoles(1.00))
+        assertEquals("1 sol con 50 céntimos", com.example.dagus.data.service.YapeVoiceAnnouncer.formatAmountInSpanishSoles(1.50))
+        assertEquals("10 céntimos", com.example.dagus.data.service.YapeVoiceAnnouncer.formatAmountInSpanishSoles(0.10))
+        assertEquals("1 céntimo", com.example.dagus.data.service.YapeVoiceAnnouncer.formatAmountInSpanishSoles(0.01))
+
+        val alert = com.example.dagus.data.service.YapePaymentAlert(
+            id = "local-tts-1",
+            sender = "Juan Perez",
+            amount = 15.50,
+            rawText = "Juan Perez te envió un pago por S/ 15.50",
+            timestampMillis = 1_750_000_000_000L,
+            formattedDateTime = "2025-06-15 10:00:00",
+            applied = false
+        )
+        assertEquals(
+            "Yape recibido de Juan Perez por 15 soles con 50 céntimos",
+            com.example.dagus.data.service.YapeVoiceAnnouncer.buildAnnouncement(alert)
+        )
+
+        val testAlert = alert.copy(sender = "Prueba DAGUS POS", amount = 0.10)
+        assertEquals(
+            "Yape recibido de Prueba DAGUS POS por 10 céntimos",
+            com.example.dagus.data.service.YapeVoiceAnnouncer.buildAnnouncement(testAlert)
+        )
+
+        // Default voice readout preference is true and persists changes
+        assertTrue(com.example.dagus.data.service.YapeDetectorPreferences.isVoiceReadoutEnabled(context))
+        com.example.dagus.data.service.YapeDetectorPreferences.setVoiceReadoutEnabled(context, false)
+        assertFalse(com.example.dagus.data.service.YapeDetectorPreferences.isVoiceReadoutEnabled(context))
+        com.example.dagus.data.service.YapeDetectorPreferences.setVoiceReadoutEnabled(context, true)
+        assertTrue(com.example.dagus.data.service.YapeDetectorPreferences.isVoiceReadoutEnabled(context))
+    }
 }
 
 

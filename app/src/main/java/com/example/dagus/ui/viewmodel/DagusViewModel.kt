@@ -54,6 +54,7 @@ import com.example.dagus.data.service.YapeLastSendStatus
 import com.example.dagus.data.service.YapePaymentAlert
 import com.example.dagus.data.service.YapePaymentParser
 import com.example.dagus.data.service.YapeSoundPlayer
+import com.example.dagus.data.service.YapeVoiceAnnouncer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -233,6 +234,7 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
         observeRealtimeAndPendingQueue()
         observeYapeAlerts()
         registerNetworkMonitor(application)
+        YapeVoiceAnnouncer.warmUp(application)
 
         viewModelScope.launch {
             try {
@@ -411,6 +413,11 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
             (listOf(alert) + existing).distinctBy { it.semanticFingerprint() }.take(10)
         }
         YapeSoundPlayer.playCashChime(getApplication())
+        YapeVoiceAnnouncer.speakIfEnabled(
+            context = getApplication(),
+            alert = alert,
+            delayMillis = 420L
+        )
 
         yapeBannerDismissJob?.cancel()
         yapeBannerDismissJob = viewModelScope.launch {
@@ -445,6 +452,13 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
                     timestampMillis = now,
                     formattedDateTime = YapePaymentParser.formatTimestamp(now),
                     applied = false
+                )
+                // Also run Spanish TTS readout immediately (if enabled) so user can verify volume
+                YapeVoiceAnnouncer.speakIfEnabled(
+                    context = getApplication(),
+                    alert = testAlert,
+                    delayMillis = 350L,
+                    forceReplay = true
                 )
                 val result = yapeAlertService.sendYapeAlertFromContext(getApplication(), testAlert)
                 _yapeLastSendStatus.value = YapeDetectorPreferences.loadLastSendStatus(getApplication())
