@@ -4,8 +4,6 @@ import android.app.Notification
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
-import com.example.dagus.data.local.DagusDatabase
-import com.example.dagus.data.local.StoreSettingsEntity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -50,14 +48,10 @@ class YapeNotificationListenerService : NotificationListenerService() {
         // 1. Trigger immediate local UI/sound alert on this device
         YapeAlertBus.emit(alert)
 
-        // 2. Push immediately to Supabase `movimientos_caja` (type = "YAPE_ALERT") for Realtime broadcast
+        // 2. Push immediately to Supabase `public.movimientos_caja` (type = "YAPE_ALERT") using shared sender + diagnostics
         serviceScope.launch {
             runCatching {
-                val settings = runCatching {
-                    DagusDatabase.getInstance(applicationContext).dagusDao().getSettings()
-                }.getOrNull() ?: StoreSettingsEntity()
-
-                val res = yapeAlertService.insertYapeAlert(settings, alert)
+                val res = yapeAlertService.sendYapeAlertFromContext(applicationContext, alert)
                 if (res.isFailure) {
                     Log.w(TAG, "No se pudo subir YAPE_ALERT a Supabase: ${res.exceptionOrNull()?.message}")
                 }

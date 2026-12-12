@@ -49,7 +49,10 @@ import com.example.dagus.data.service.SupabaseGlobalSettingsService
 import com.example.dagus.data.service.SupabaseRealtimeClient
 import com.example.dagus.data.service.SupabaseYapeAlertService
 import com.example.dagus.data.service.YapeAlertBus
+import com.example.dagus.data.service.YapeDetectorPreferences
+import com.example.dagus.data.service.YapeLastSendStatus
 import com.example.dagus.data.service.YapePaymentAlert
+import com.example.dagus.data.service.YapePaymentParser
 import com.example.dagus.data.service.YapeSoundPlayer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -194,6 +197,12 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
     private val _recentYapeAlerts = MutableStateFlow<List<YapePaymentAlert>>(emptyList())
     val recentYapeAlerts: StateFlow<List<YapePaymentAlert>> = _recentYapeAlerts.asStateFlow()
 
+    private val _yapeLastSendStatus = MutableStateFlow(YapeDetectorPreferences.loadLastSendStatus(application))
+    val yapeLastSendStatus: StateFlow<YapeLastSendStatus?> = _yapeLastSendStatus.asStateFlow()
+
+    private val _isSimulatingYape = MutableStateFlow(false)
+    val isSimulatingYape: StateFlow<Boolean> = _isSimulatingYape.asStateFlow()
+
     private val appUpdater = AppUpdaterService()
     private val _appUpdateState = MutableStateFlow(
         AppUpdateUiState(
@@ -230,6 +239,11 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
                 val (restoredUser, syncRes, loadedSettings) = withContext(Dispatchers.IO) {
                     storage.initializeIfNeeded()
                     val currentSettings = database.dagusDao().getSettings() ?: StoreSettingsEntity()
+                    YapeDetectorPreferences.saveSupabaseCredentials(
+                        application,
+                        currentSettings.supabaseUrl,
+                        currentSettings.supabaseAnonKey
+                    )
                     val savedSession = initialPersistedSession ?: SessionPersistenceStore.load(application)
                     val pullRes = if (savedSession == null) {
                         runCatching { storage.pullUsersFromCloudForLogin() }.getOrNull()
@@ -346,6 +360,13 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
                 handleIncomingYapeAlert(alert)
             }
         }
+        viewModelScope.launch {
+            YapeDetectorPreferences.lastSendStatusFlow.collect { status ->
+                if (status != null) {
+                    _yapeLastSendStatus.value = status
+                }
+            }
+        }
         if (!SupabaseConfigResolver.disableNetworkForTests) {
             yapePollingJob?.cancel()
             yapePollingJob = viewModelScope.launch(Dispatchers.IO) {
@@ -403,6 +424,42 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
     fun dismissYapeAlert() {
         yapeBannerDismissJob?.cancel()
         _activeYapeAlert.value = null
+    }
+
+    /**
+     * Executes the exact same Supabase `movimientos_caja` (`type = "YAPE_ALERT"`) insert
+     * function used by `YapeNotificationListenerService` with a S/ 0.10 test alert so the
+     * user can verify instant delivery to Web & Android without a real transfer.
+     */
+    fun simulateTestYapeAlert() {
+        if (_isSimulatingYape.value) return
+        viewModelScope.launch {
+            _isSimulatingYape.value = true
+            try {
+                val now = System.currentTimeMillis()
+                val testAlert = YapePaymentAlert(
+                    id = "local-test-${UUID.randomUUID()}",
+                    sender = "Prueba DAGUS POS",
+                    amount = 0.10,
+                    rawText = "Prueba DAGUS POS te envió un pago por S/ 0.10",
+                    timestampMillis = now,
+                    formattedDateTime = YapePaymentParser.formatTimestamp(now),
+                    applied = false
+                )
+                val result = yapeAlertService.sendYapeAlertFromContext(getApplication(), testAlert)
+                _yapeLastSendStatus.value = YapeDetectorPreferences.loadLastSendStatus(getApplication())
+                if (result.isSuccess) {
+                    val savedAlert = result.getOrNull() ?: testAlert
+                    YapeAlertBus.emit(savedAlert)
+                    showToast("Yape de prueba enviado a Supabase (S/ 0.10)")
+                } else {
+                    val detail = result.exceptionOrNull()?.localizedMessage?.take(120) ?: "revisa el diagnóstico"
+                    showToast("Error al enviar Yape de prueba: $detail")
+                }
+            } finally {
+                _isSimulatingYape.value = false
+            }
+        }
     }
 
     override fun onCleared() {
@@ -467,6 +524,11 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
                     supabaseAnonKey = supabaseAnonKey.trim()
                 )
                 storage.saveSettings(next)
+                YapeDetectorPreferences.saveSupabaseCredentials(
+                    getApplication(),
+                    next.supabaseUrl,
+                    next.supabaseAnonKey
+                )
                 next
             }
             val configured = SupabaseConfigResolver.resolve(updated) != null
@@ -1846,6 +1908,11 @@ class DagusViewModel(application: Application) : AndroidViewModel(application) {
         if (!requireAdmin("modificar la configuración")) return
         viewModelScope.launch {
             storage.saveSettings(settings)
+            YapeDetectorPreferences.saveSupabaseCredentials(
+                getApplication(),
+                settings.supabaseUrl,
+                settings.supabaseAnonKey
+            )
             val configured = SupabaseConfigResolver.resolve(settings) != null
             _cloudSyncState.update { it.copy(isConfigured = configured) }
             if (configured) {

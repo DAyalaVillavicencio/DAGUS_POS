@@ -2,11 +2,15 @@ package com.example.dagus.data.service
 
 import android.content.Context
 import androidx.core.app.NotificationManagerCompat
+import com.example.dagus.data.local.DagusDatabase
 import com.example.dagus.data.local.StoreSettingsEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -58,13 +62,30 @@ object YapeAlertBus {
     }
 }
 
+data class YapeLastSendStatus(
+    val isSuccess: Boolean,
+    val summary: String,
+    val errorDetail: String? = null,
+    val timestampLabel: String = ""
+)
+
 /**
- * Stores user preference for the Yape Notification Detector and inspects whether
- * Android's Notification Listener permission has been granted to DAGUS POS.
+ * Stores user preference, mirrored Supabase credentials, and last send diagnostics for the
+ * Yape Notification Detector so the background NotificationListenerService always has direct
+ * access to credentials and reports live status into Settings.
  */
 object YapeDetectorPreferences {
     private const val PREFS_NAME = "dagus_yape_detector_prefs"
     private const val KEY_ENABLED = "yape_detector_enabled"
+    private const val KEY_SUPABASE_URL = "mirrored_supabase_url"
+    private const val KEY_SUPABASE_ANON_KEY = "mirrored_supabase_anon_key"
+    private const val KEY_LAST_SEND_OK = "last_send_ok"
+    private const val KEY_LAST_SEND_SUMMARY = "last_send_summary"
+    private const val KEY_LAST_SEND_ERROR = "last_send_error"
+    private const val KEY_LAST_SEND_TIME = "last_send_time"
+
+    private val _lastSendStatusFlow = MutableStateFlow<YapeLastSendStatus?>(null)
+    val lastSendStatusFlow: StateFlow<YapeLastSendStatus?> = _lastSendStatusFlow.asStateFlow()
 
     fun isNotificationAccessGranted(context: Context): Boolean {
         return runCatching {
@@ -85,6 +106,48 @@ object YapeDetectorPreferences {
 
     fun isActive(context: Context): Boolean =
         isNotificationAccessGranted(context) && isUserEnabled(context)
+
+    fun saveSupabaseCredentials(context: Context, url: String, anonKey: String) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit()
+            .putString(KEY_SUPABASE_URL, url.trim())
+            .putString(KEY_SUPABASE_ANON_KEY, anonKey.trim())
+            .apply()
+    }
+
+    fun loadSupabaseCredentials(context: Context): Pair<String, String> {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val url = prefs.getString(KEY_SUPABASE_URL, null)?.trim().orEmpty()
+        val key = prefs.getString(KEY_SUPABASE_ANON_KEY, null)?.trim().orEmpty()
+        return url to key
+    }
+
+    fun saveLastSendStatus(context: Context, status: YapeLastSendStatus) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit()
+            .putBoolean(KEY_LAST_SEND_OK, status.isSuccess)
+            .putString(KEY_LAST_SEND_SUMMARY, status.summary)
+            .putString(KEY_LAST_SEND_ERROR, status.errorDetail.orEmpty())
+            .putString(KEY_LAST_SEND_TIME, status.timestampLabel)
+            .apply()
+        _lastSendStatusFlow.value = status
+    }
+
+    fun loadLastSendStatus(context: Context): YapeLastSendStatus? {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val summary = prefs.getString(KEY_LAST_SEND_SUMMARY, null)?.trim().orEmpty()
+        if (summary.isEmpty()) return _lastSendStatusFlow.value
+        val loaded = YapeLastSendStatus(
+            isSuccess = prefs.getBoolean(KEY_LAST_SEND_OK, false),
+            summary = summary,
+            errorDetail = prefs.getString(KEY_LAST_SEND_ERROR, null)?.trim()?.takeIf { it.isNotEmpty() },
+            timestampLabel = prefs.getString(KEY_LAST_SEND_TIME, null)?.trim().orEmpty()
+        )
+        if (_lastSendStatusFlow.value == null) {
+            _lastSendStatusFlow.value = loaded
+        }
+        return loaded
+    }
 }
 
 /**
@@ -302,6 +365,7 @@ object YapePaymentParser {
         val conceptObj: JSONObject? = when (val rawConcept = row.opt("concept")) {
             is JSONObject -> rawConcept
             is String -> runCatching { JSONObject(rawConcept.trim()) }.getOrNull()
+            null -> null
             else -> null
         }
 
@@ -384,35 +448,161 @@ class SupabaseYapeAlertService {
         .writeTimeout(15, TimeUnit.SECONDS)
         .build()
 
-    fun buildInsertPayload(alert: YapePaymentAlert): JSONObject {
+    fun buildInsertPayload(
+        alert: YapePaymentAlert,
+        userId: String? = null,
+        includeUserId: Boolean = true
+    ): JSONObject {
         val roundedAmount = BigDecimal.valueOf(alert.amount).setScale(2, RoundingMode.HALF_UP).toDouble()
         return JSONObject().apply {
             put("type", YapePaymentParser.YAPE_ALERT_TYPE)
-            put("concept", YapePaymentParser.buildConceptJson(alert))
             put("amount", roundedAmount)
+            put("concept", YapePaymentParser.buildConceptJson(alert))
+            if (includeUserId) {
+                val cleanUserId = userId?.trim()?.takeIf { it.isNotEmpty() }
+                if (cleanUserId != null) {
+                    put("user_id", cleanUserId)
+                } else {
+                    put("user_id", JSONObject.NULL)
+                }
+            }
         }
+    }
+
+    /**
+     * Resolves Supabase credentials from persistent app config (Room StoreSettings + mirrored
+     * SharedPreferences, falling back to default project credentials), attaches the current
+     * session user_id (or null), inserts into `public.movimientos_caja`, and records the exact
+     * diagnostic status so both the background NotificationListenerService and the Settings
+     * test button share 100% identical logic.
+     */
+    suspend fun sendYapeAlertFromContext(
+        context: Context,
+        alert: YapePaymentAlert,
+        settingsOverride: StoreSettingsEntity? = null
+    ): Result<YapePaymentAlert> = withContext(Dispatchers.IO) {
+        val roomSettings = settingsOverride ?: runCatching {
+            DagusDatabase.getInstance(context.applicationContext).dagusDao().getSettings()
+        }.getOrNull() ?: StoreSettingsEntity()
+
+        val (mirroredUrl, mirroredKey) = YapeDetectorPreferences.loadSupabaseCredentials(context.applicationContext)
+        val effectiveSettings = roomSettings.copy(
+            supabaseUrl = roomSettings.supabaseUrl.trim().ifBlank { mirroredUrl },
+            supabaseAnonKey = roomSettings.supabaseAnonKey.trim().ifBlank { mirroredKey }
+        )
+
+        val persistedSession = SessionPersistenceStore.load(context.applicationContext)
+        val currentUserId = persistedSession?.userUuid?.trim()?.takeIf { it.isNotEmpty() }
+
+        val result = insertYapeAlert(
+            settings = effectiveSettings,
+            alert = alert,
+            userId = currentUserId
+        )
+
+        val timeLabel = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+        if (result.isSuccess) {
+            YapeDetectorPreferences.saveLastSendStatus(
+                context.applicationContext,
+                YapeLastSendStatus(
+                    isSuccess = true,
+                    summary = "Último envío: OK (S/ ${alert.formattedAmount()})",
+                    errorDetail = null,
+                    timestampLabel = timeLabel
+                )
+            )
+        } else {
+            val errMsg = result.exceptionOrNull()?.localizedMessage?.trim().orEmpty()
+                .ifBlank { "Error desconocido al enviar a Supabase" }
+            YapeDetectorPreferences.saveLastSendStatus(
+                context.applicationContext,
+                YapeLastSendStatus(
+                    isSuccess = false,
+                    summary = "Último envío: ERROR (S/ ${alert.formattedAmount()})",
+                    errorDetail = errMsg,
+                    timestampLabel = timeLabel
+                )
+            )
+        }
+        result
     }
 
     suspend fun insertYapeAlert(
         settings: StoreSettingsEntity,
-        alert: YapePaymentAlert
+        alert: YapePaymentAlert,
+        userId: String? = null
     ): Result<YapePaymentAlert> = withContext(Dispatchers.IO) {
         if (SupabaseConfigResolver.disableNetworkForTests) {
             return@withContext Result.success(alert)
         }
         val creds = SupabaseConfigResolver.resolve(settings)
-            ?: return@withContext Result.failure(IllegalStateException("Supabase no configurado"))
+            ?: return@withContext Result.failure(IllegalStateException("Supabase no configurado (URL/Key vacías o inválidas)"))
 
+        val firstAttempt = executeInsertPost(
+            creds = creds,
+            bodyObj = buildInsertPayload(alert = alert, userId = userId, includeUserId = true),
+            alert = alert
+        )
+        if (firstAttempt.isSuccess) return@withContext firstAttempt
+
+        val firstError = firstAttempt.exceptionOrNull()?.message.orEmpty()
+        val lowerErr = firstError.lowercase(Locale.ROOT)
+
+        // If Postgres rejected user_id due to UUID/bigint type or foreign-key constraint, retry with user_id = null
+        val isUserIdValueRejected = !userId.isNullOrBlank() && (
+            lowerErr.contains("user_id") ||
+                lowerErr.contains("22p02") ||
+                lowerErr.contains("23503") ||
+                lowerErr.contains("invalid input syntax") ||
+                lowerErr.contains("foreign key")
+            )
+        if (isUserIdValueRejected) {
+            val nullUserRetry = executeInsertPost(
+                creds = creds,
+                bodyObj = buildInsertPayload(alert = alert, userId = null, includeUserId = true),
+                alert = alert
+            )
+            if (nullUserRetry.isSuccess) return@withContext nullUserRetry
+
+            val secondErrLower = nullUserRetry.exceptionOrNull()?.message.orEmpty().lowercase(Locale.ROOT)
+            if (secondErrLower.contains("pgrst204") && secondErrLower.contains("user_id")) {
+                return@withContext executeInsertPost(
+                    creds = creds,
+                    bodyObj = buildInsertPayload(alert = alert, userId = null, includeUserId = false),
+                    alert = alert
+                )
+            }
+            return@withContext nullUserRetry
+        }
+
+        // If PostgREST schema cache reports column `user_id` doesn't exist, retry without `user_id`
+        if (lowerErr.contains("pgrst204") && lowerErr.contains("user_id")) {
+            return@withContext executeInsertPost(
+                creds = creds,
+                bodyObj = buildInsertPayload(alert = alert, userId = null, includeUserId = false),
+                alert = alert
+            )
+        }
+
+        firstAttempt
+    }
+
+    private fun executeInsertPost(
+        creds: SupabaseCredentials,
+        bodyObj: JSONObject,
+        alert: YapePaymentAlert
+    ): Result<YapePaymentAlert> {
         val jsonMedia = "application/json; charset=utf-8".toMediaType()
-        val bodyObj = buildInsertPayload(alert)
         val url = "${creds.baseUrl}/rest/v1/${YapePaymentParser.TABLE_CASH_MOVEMENTS}"
 
-        runCatching {
+        return runCatching {
             val request = Request.Builder()
                 .url(url)
                 .addHeader("apikey", creds.anonKey)
                 .addHeader("Authorization", "Bearer ${creds.anonKey}")
                 .addHeader("Content-Type", "application/json")
+                .addHeader("Accept-Profile", "public")
+                .addHeader("Content-Profile", "public")
                 .addHeader("Prefer", "return=representation")
                 .post(bodyObj.toString().toRequestBody(jsonMedia))
                 .build()
@@ -420,7 +610,7 @@ class SupabaseYapeAlertService {
             client.newCall(request).execute().use { resp ->
                 val respBody = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    throw IllegalStateException("HTTP ${resp.code}: ${respBody.take(220)}")
+                    throw IllegalStateException("HTTP ${resp.code}: ${respBody.ifBlank { resp.message }.take(280)}")
                 }
                 val parsed = runCatching {
                     val arr = JSONArray(respBody)

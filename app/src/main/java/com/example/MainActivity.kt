@@ -144,6 +144,8 @@ fun DagusPosApp(
     val sendingSunatSaleIds by viewModel.sendingSunatSaleIds.collectAsStateWithLifecycle()
     val activeYapeAlert by viewModel.activeYapeAlert.collectAsStateWithLifecycle()
     val recentYapeAlerts by viewModel.recentYapeAlerts.collectAsStateWithLifecycle()
+    val yapeLastSendStatus by viewModel.yapeLastSendStatus.collectAsStateWithLifecycle()
+    val isSimulatingYape by viewModel.isSimulatingYape.collectAsStateWithLifecycle()
     val appUpdateState by viewModel.appUpdateState.collectAsStateWithLifecycle()
 
     var selectedTab by rememberSaveable { mutableStateOf(DagusTab.POS) }
@@ -493,6 +495,9 @@ fun DagusPosApp(
                             authState = authState,
                             cloudSyncState = cloudSyncState,
                             recentYapeAlerts = recentYapeAlerts,
+                            yapeLastSendStatus = yapeLastSendStatus,
+                            isSimulatingYape = isSimulatingYape,
+                            onSimulateTestYape = viewModel::simulateTestYapeAlert,
                             appUpdateState = appUpdateState,
                             onCheckForUpdates = viewModel::checkForAppUpdates,
                             onDownloadAndInstallUpdate = viewModel::downloadAndInstallAppUpdate,

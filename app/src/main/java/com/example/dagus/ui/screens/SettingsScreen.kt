@@ -98,6 +98,7 @@ import com.example.dagus.data.service.ReceiptPrintService
 import com.example.dagus.data.service.SupabaseConfigResolver
 import com.example.dagus.data.service.SupabaseGlobalSettingsService
 import com.example.dagus.data.service.YapeDetectorPreferences
+import com.example.dagus.data.service.YapeLastSendStatus
 import com.example.dagus.data.service.YapePaymentAlert
 import com.example.dagus.ui.components.DagusGradientHeader
 import com.example.dagus.ui.viewmodel.AuthSessionState
@@ -125,6 +126,9 @@ fun SettingsScreen(
     authState: AuthSessionState,
     cloudSyncState: CloudSyncUiState,
     recentYapeAlerts: List<YapePaymentAlert> = emptyList(),
+    yapeLastSendStatus: YapeLastSendStatus? = null,
+    isSimulatingYape: Boolean = false,
+    onSimulateTestYape: () -> Unit = {},
     appUpdateState: AppUpdateUiState = AppUpdateUiState(),
     onCheckForUpdates: () -> Unit = {},
     onDownloadAndInstallUpdate: (GitHubReleaseInfo) -> Unit = {},
@@ -754,6 +758,114 @@ fun SettingsScreen(
                             },
                             fontWeight = FontWeight.Bold
                         )
+                    }
+
+                    // Diagnóstico visual del último envío a Supabase (`public.movimientos_caja`)
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = when {
+                            yapeLastSendStatus == null -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                            yapeLastSendStatus.isSuccess -> EmeraldContainer.copy(alpha = 0.7f)
+                            else -> RedContainer.copy(alpha = 0.85f)
+                        },
+                        border = BorderStroke(
+                            1.dp,
+                            when {
+                                yapeLastSendStatus == null -> MaterialTheme.colorScheme.outlineVariant
+                                yapeLastSendStatus.isSuccess -> EmeraldPrimary.copy(alpha = 0.35f)
+                                else -> RedCritical.copy(alpha = 0.45f)
+                            }
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("yape_last_send_status_box")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            if (yapeLastSendStatus == null) {
+                                Text(
+                                    text = "Último envío: Sin envíos registrados aún",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = "Pulsa el botón de prueba para verificar el guardado inmediato en movimientos_caja.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            } else {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = yapeLastSendStatus.summary,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (yapeLastSendStatus.isSuccess) EmeraldOnContainer else RedOnContainer,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (yapeLastSendStatus.timestampLabel.isNotBlank()) {
+                                        Text(
+                                            text = yapeLastSendStatus.timestampLabel,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = JetBrainsMono,
+                                            color = if (yapeLastSendStatus.isSuccess) EmeraldOnContainer else RedOnContainer
+                                        )
+                                    }
+                                }
+                                if (!yapeLastSendStatus.isSuccess && !yapeLastSendStatus.errorDetail.isNullOrBlank()) {
+                                    Text(
+                                        text = yapeLastSendStatus.errorDetail,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontFamily = JetBrainsMono,
+                                        color = RedOnContainer
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = onSimulateTestYape,
+                        enabled = !isSimulatingYape,
+                        border = BorderStroke(1.2.dp, YapePurple),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("simulate_yape_test_button")
+                    ) {
+                        if (isSimulatingYape) {
+                            CircularProgressIndicator(
+                                color = YapePurple,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "Enviando Yape de prueba...",
+                                fontWeight = FontWeight.Bold,
+                                color = YapePurple
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.Send,
+                                contentDescription = "Simular Yape de prueba",
+                                tint = YapePurple,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "Simular Yape de Prueba (S/ 0.10)",
+                                fontWeight = FontWeight.Bold,
+                                color = YapePurple
+                            )
+                        }
                     }
 
                     if (recentYapeAlerts.isNotEmpty()) {

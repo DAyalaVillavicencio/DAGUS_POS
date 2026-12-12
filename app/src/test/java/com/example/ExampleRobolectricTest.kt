@@ -122,6 +122,9 @@ class ExampleRobolectricTest {
         composeTestRule.waitForIdle()
         assertTrue(composeTestRule.onAllNodesWithTag("history_pdf_format_80mm").fetchSemanticsNodes().isNotEmpty())
         assertTrue(composeTestRule.onAllNodesWithTag("history_pdf_format_a4").fetchSemanticsNodes().isNotEmpty())
+        composeTestRule.waitUntil(timeoutMillis = 5_000) {
+            composeTestRule.onAllNodesWithTag("history_download_pdf_NV01-000001").fetchSemanticsNodes().isNotEmpty()
+        }
         assertTrue(composeTestRule.onAllNodesWithTag("history_download_pdf_NV01-000001").fetchSemanticsNodes().isNotEmpty())
         assertTrue(composeTestRule.onAllNodesWithTag("history_share_pdf_NV01-000001").fetchSemanticsNodes().isNotEmpty())
 
@@ -1751,9 +1754,10 @@ class ExampleRobolectricTest {
         }.toString()
         rtClient.handleIncomingMessage(realtimeMsg)
         assertNotNull(receivedRemoteAlert)
-        assertEquals("9012", receivedRemoteAlert!!.id)
-        assertEquals("Juan Perez", receivedRemoteAlert!!.sender)
-        assertEquals(45.0, receivedRemoteAlert!!.amount, 0.001)
+        val parsedRemote = receivedRemoteAlert!!
+        assertEquals("9012", parsedRemote.id)
+        assertEquals("Juan Perez", parsedRemote.sender)
+        assertEquals(45.0, parsedRemote.amount, 0.001)
         assertEquals(0, remoteTableSyncCount)
     }
 
@@ -1852,6 +1856,90 @@ class ExampleRobolectricTest {
                 installedVersionCode = 5
             )
         )
+    }
+
+    @Test
+    fun `Yape Supabase insert payload includes exact movimientos_caja columns user_id and diagnostics persist`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val yapeService = com.example.dagus.data.service.SupabaseYapeAlertService()
+
+        val testAlert = com.example.dagus.data.service.YapePaymentAlert(
+            id = "local-test-1",
+            sender = "Prueba DAGUS POS",
+            amount = 0.10,
+            rawText = "Prueba DAGUS POS te envió un pago por S/ 0.10",
+            timestampMillis = 1_750_000_000_000L,
+            formattedDateTime = "2025-06-15 10:00:00",
+            applied = false
+        )
+
+        // 1. Exact payload with active user_id
+        val payloadWithUser = yapeService.buildInsertPayload(testAlert, userId = "uuid-admin-99")
+        assertEquals("YAPE_ALERT", payloadWithUser.getString("type"))
+        assertEquals(0.10, payloadWithUser.getDouble("amount"), 0.0001)
+        assertEquals("uuid-admin-99", payloadWithUser.getString("user_id"))
+        val conceptJson = JSONObject(payloadWithUser.getString("concept"))
+        assertEquals("Prueba DAGUS POS", conceptJson.getString("sender"))
+        assertEquals(0.10, conceptJson.getDouble("amount"), 0.0001)
+        assertEquals("Prueba DAGUS POS te envió un pago por S/ 0.10", conceptJson.getString("raw"))
+
+        // 2. Exact payload with null user_id
+        val payloadNullUser = yapeService.buildInsertPayload(testAlert, userId = null)
+        assertEquals("YAPE_ALERT", payloadNullUser.getString("type"))
+        assertTrue(payloadNullUser.has("user_id"))
+        assertTrue(payloadNullUser.isNull("user_id"))
+
+        // 3. Fallback payload without user_id when PostgREST schema lacks column
+        val payloadWithoutUser = yapeService.buildInsertPayload(testAlert, userId = null, includeUserId = false)
+        assertFalse(payloadWithoutUser.has("user_id"))
+
+        // 4. Mirrored Supabase credentials round-trip for background NotificationListenerService
+        com.example.dagus.data.service.YapeDetectorPreferences.saveSupabaseCredentials(
+            context,
+            "https://example.supabase.co",
+            "anon-test-key"
+        )
+        val (savedUrl, savedKey) = com.example.dagus.data.service.YapeDetectorPreferences.loadSupabaseCredentials(context)
+        assertEquals("https://example.supabase.co", savedUrl)
+        assertEquals("anon-test-key", savedKey)
+
+        // 5. Last send diagnostics persistence (OK & HTTP error)
+        val okStatus = com.example.dagus.data.service.YapeLastSendStatus(
+            isSuccess = true,
+            summary = "Último envío: OK (S/ 0.10)",
+            errorDetail = null,
+            timestampLabel = "14:22:05"
+        )
+        com.example.dagus.data.service.YapeDetectorPreferences.saveLastSendStatus(context, okStatus)
+        val loadedOk = com.example.dagus.data.service.YapeDetectorPreferences.loadLastSendStatus(context)
+        assertNotNull(loadedOk)
+        assertTrue(loadedOk!!.isSuccess)
+        assertEquals("Último envío: OK (S/ 0.10)", loadedOk.summary)
+        assertNull(loadedOk.errorDetail)
+
+        val errStatus = com.example.dagus.data.service.YapeLastSendStatus(
+            isSuccess = false,
+            summary = "Último envío: ERROR (S/ 0.10)",
+            errorDetail = "HTTP 401: Invalid API key",
+            timestampLabel = "14:23:10"
+        )
+        com.example.dagus.data.service.YapeDetectorPreferences.saveLastSendStatus(context, errStatus)
+        val loadedErr = com.example.dagus.data.service.YapeDetectorPreferences.loadLastSendStatus(context)
+        assertNotNull(loadedErr)
+        assertFalse(loadedErr!!.isSuccess)
+        assertEquals("HTTP 401: Invalid API key", loadedErr.errorDetail)
+
+        // 6. Shared sendYapeAlertFromContext records OK status in test mode
+        val sendRes = yapeService.sendYapeAlertFromContext(
+            context = context,
+            alert = testAlert,
+            settingsOverride = StoreSettingsEntity()
+        )
+        assertTrue(sendRes.isSuccess)
+        val statusAfterSend = com.example.dagus.data.service.YapeDetectorPreferences.loadLastSendStatus(context)
+        assertNotNull(statusAfterSend)
+        assertTrue(statusAfterSend!!.isSuccess)
+        assertEquals("Último envío: OK (S/ 0.10)", statusAfterSend.summary)
     }
 }
 
